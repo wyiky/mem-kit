@@ -1,44 +1,114 @@
 #!/usr/bin/env python3
-"""mem — shared memory search across AI coding agents. Read-only: no copying, no merging, no network.
-mem — 多个 AI 编码工具之间共享记忆。只读检索，不复制、不合并、不联网。
+"""mem — shared memory search across AI coding agents.
+mem — 多个 AI 编码工具之间共享记忆。默认直接原地读取已授权记忆文件，无需数据库、后台服务或网络。
 
 Config: ~/.config/mem/config.json   Aliases: ~/.config/mem/aliases.tsv
 Language: MEM_LANG=zh|en (default: follows system language)
 """
-import glob, json, os, re, shutil, subprocess, sys, time
+import argparse
+import glob
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
 
-VERSION = "1.1.0"
+VERSION = "2.0.0"
 H = os.path.expanduser("~")
-CONF_DIR = os.environ.get("MEM_CONFIG_DIR", f"{H}/.config/mem")
-CONF = f"{CONF_DIR}/config.json"
-ALIAS_FILE = os.environ.get("MEM_ALIASES", f"{CONF_DIR}/aliases.tsv")
+CONF_DIR = os.environ.get("MEM_CONFIG_DIR", os.path.join(H, ".config", "mem"))
+CONF = os.path.join(CONF_DIR, "config.json")
+ALIAS_FILE = os.environ.get("MEM_ALIASES", os.path.join(CONF_DIR, "aliases.tsv"))
+
+# Built-in default locations of each agent (public install layout, not user-specific)
+REGISTRY = {
+    "claude": {
+        "memory": ["~/.claude/projects/*/memory"],
+        "instructions": "~/.claude/CLAUDE.md",
+        "allow": "claude",
+    },
+    "codex": {
+        "memory": ["~/.codex/memories"],
+        "instructions": "~/.codex/AGENTS.md",
+    },
+    "zcode": {
+        "memory": ["~/.zcode/cli/memories/projects"],
+        "instructions": "~/.zcode/AGENTS.md",
+    },
+    "grok": {
+        "memory": ["~/.grok/memory-v2", "~/.grok/memory"],
+        "instructions": "~/.grok/AGENTS.md",
+        "allow": "grok",
+    },
+    "opencode": {
+        "memory": [],
+        "instructions": "~/.config/opencode/AGENTS.md",
+    },
+    "dsh": {
+        "memory": [],
+        "instructions": "~/.dsh/AGENTS.md",
+    },
+    "antigravity": {
+        "memory": ["~/.gemini/antigravity/memory"],
+        "instructions": "~/.gemini/config/AGENTS.md",
+    },
+}
+
+READONLY_SUBCOMMANDS = ("map", "search", "show", "recent", "doctor")
+CLAUDE_READONLY_ALLOW = ["Bash(mem {}*)".format(c) for c in READONLY_SUBCOMMANDS]
+GROK_READONLY_ALLOW = ["Bash(mem {}*)".format(c) for c in READONLY_SUBCOMMANDS]
+
+HEADING_RE = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$")
+HEADING_CLOSE_RE = re.compile(r"(?:^|[ \t]+)#+$")
+FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+ARCHIVE_HINT_RE = re.compile(
+    r"(冻结视角|历史冻结|口径可能过期|frozen\s+snapshot|archived\s+snapshot|read-?only\s+archive)",
+    re.IGNORECASE,
+)
+
+DEFAULT_SHOW_MAX_LINES = 200
+DEFAULT_SHOW_MAX_CHARS = 24000
+DEFAULT_OUTLINE_DEPTH = 2
+DEFAULT_OUTLINE_LIMIT = 80
+LARGE_FILE_BYTES = 40000
+OVERSIZED_FILE_BYTES = 200000
+OVERSIZED_HEADING_COUNT = 500
+
 
 def detect_zh():
     v = os.environ.get("MEM_LANG", "").lower()
-    if v: return v.startswith("zh")
+    if v:
+        return v.startswith("zh")
     for k in ("LC_ALL", "LC_MESSAGES", "LANG"):
         v = os.environ.get(k, "")
-        if v and v not in ("C", "POSIX", "C.UTF-8"): return v.lower().startswith("zh")
+        if v and v not in ("C", "POSIX", "C.UTF-8"):
+            return v.lower().startswith("zh")
     if sys.platform == "darwin":
         try:
-            r = subprocess.run(["defaults", "read", "-g", "AppleLanguages"], capture_output=True, text=True, timeout=2)
+            r = subprocess.run(
+                ["defaults", "read", "-g", "AppleLanguages"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
             return '"zh' in r.stdout.split(",")[0]
-        except Exception: pass
+        except Exception:
+            pass
     return False
 
+
 ZH = detect_zh()
-def L(zh, en): return zh if ZH else en
 
-# Public default locations of each agent (from each tool's docs / install layout, not user-specific)
-REGISTRY = {
-    "claude":   {"memory": ["~/.claude/projects/*/memory"], "instructions": "~/.claude/CLAUDE.md", "allow": "claude"},
-    "codex":    {"memory": ["~/.codex/memories"],           "instructions": "~/.codex/AGENTS.md"},
-    "zcode":    {"memory": ["~/.zcode/cli/memories/projects"], "instructions": "~/.zcode/AGENTS.md"},
-    "grok":     {"memory": ["~/.grok/memory-v2", "~/.grok/memory"], "instructions": "~/.grok/AGENTS.md", "allow": "grok"},
-    "opencode": {"memory": [],                              "instructions": "~/.config/opencode/AGENTS.md"},
-}
 
-UNCONFIGURED = L("""mem 尚未配置。不要自己猜要共享哪些工具。
+def L(zh, en):
+    return zh if ZH else en
+
+
+UNCONFIGURED = L(
+    """mem 尚未配置。不要自己猜要共享哪些工具。
 
 先问主人：这台机器上有哪几个 AI 工具需要共享记忆？
   已知可选：{known}
@@ -46,7 +116,8 @@ UNCONFIGURED = L("""mem 尚未配置。不要自己猜要共享哪些工具。
 
 拿到回答后运行：
   mem init --agents claude,codex,...
-""", """mem is not configured yet. Do not guess which agents to share.
+""",
+    """mem is not configured yet. Do not guess which agents to share.
 
 Ask the owner first: which AI agents on this machine should share memory?
   Known: {known}
@@ -54,7 +125,8 @@ Ask the owner first: which AI agents on this machine should share memory?
 
 Once you have the answer, run:
   mem init --agents claude,codex,...
-""")
+""",
+)
 
 BLOCK_ZH = """<!-- mem:begin -->
 ## 跨工具共享记忆
@@ -65,11 +137,11 @@ BLOCK_ZH = """<!-- mem:begin -->
 - 主人点名某个工具，比如"去 Codex 那边找一下……""看看 Grok 记了什么"，就加 `--agent codex` 或 `--agent grok` 只搜那一家。
 - 不要直接 cat 或 Read 各工具的记忆目录，统一走 mem。
 - 如果 `mem` 提示尚未配置：先问主人这台机器上有哪几个 AI 工具要共享记忆，拿到回答再跑 `mem init --agents ...`。不要自己猜。
-- 看命中内容用 `mem show <路径> --section '<标题>'`。大文件只给大纲，按节读。
-- 库有多大、在哪里，跑 `mem map` 现查，不要凭印象判断。
+- 看命中内容用 `mem show <路径> --section '<标题>'` 或 `--lines 起始:结束`。大文件默认给精简大纲，按节或按行范围读。
+- 库有多大、在哪里，跑 `mem map` 现查；怀疑漏目录或配置异常，跑 `mem doctor`（只读体检）。
 - 怀疑索引落后于最新会话，跑 `mem recent --days 7 词`。
-- 换词两轮（中英文都试过）仍然 0 命中，就是记忆里没有，如实说，不要接着猜。
-- 记忆是线索不是事实：端口、地址、版本、文件位置这类会变的信息，用之前先核实。
+- 换词两轮（中英文都试过）仍无命中，说明在当前授权范围和检索条件下未找到，如实说明，不要接着猜。
+- 记忆是线索不是事实：留意结果中的修改日期，端口、地址、版本、文件位置这类会变的信息用之前先核实。
 - 只写本工具自己的记忆目录，一条一个文件，写完在本库索引里加一行指针。不要改别的工具的记忆文件，有些工具会整体重生成，你写进去的会丢。
 <!-- mem:end -->"""
 
@@ -82,365 +154,2468 @@ BLOCK_EN = """<!-- mem:begin -->
 - If the owner names an agent, e.g. "check what Codex has on…" or "look in Grok's notes", add `--agent codex` / `--agent grok` to search only that one.
 - Do not cat or Read agents' memory directories directly; always go through mem.
 - If `mem` says it is not configured: ask the owner which AI agents on this machine should share memory, then run `mem init --agents ...`. Do not guess.
-- To read a hit, use `mem show <path> --section '<heading>'`. Large files return an outline only; read section by section.
-- For store sizes and locations, run `mem map`. Do not rely on remembered numbers.
+- To read a hit, use `mem show <path> --section '<heading>'` or `--lines START:END`. Large files return a bounded outline; read by section or line range.
+- For store sizes and locations, run `mem map`; to diagnose missing stores or oversized files, run `mem doctor` (read-only).
 - If the index may lag behind recent sessions, run `mem recent --days 7 <word>`.
-- Two rounds of different words (try other languages too) with 0 hits means it is not in memory. Say so; do not keep guessing.
-- Memory is a lead, not a fact: ports, addresses, versions and file locations drift. Verify before use.
+- Two rounds of different words (try other languages too) with 0 hits means nothing was found within the authorized scope and current query terms. Say so; do not keep guessing.
+- Memory is a lead, not a fact: pay attention to modified dates; ports, addresses, versions and file locations drift. Verify before use.
 - Only write to your own agent's memory directory, one fact per file, and add a pointer line to your own index. Never edit another agent's memory files; some agents regenerate them wholesale and your edits will be lost.
 <!-- mem:end -->"""
 
 BLOCK = BLOCK_ZH if ZH else BLOCK_EN
 MARK = re.compile(r"<!-- mem:begin -->.*?<!-- mem:end -->", re.S)
 
-# ---------- basics ----------
 
-def x(p): return os.path.expanduser(p)
+# ---------- basics & safe filesystem helpers ----------
 
-def sh(cmd):
-    return subprocess.run(cmd, shell=True, capture_output=True, text=True).stdout.strip()
+
+def x(p):
+    return os.path.expanduser(p)
+
+
+def is_within(child_real, root_real):
+    try:
+        return os.path.commonpath([child_real, root_real]) == root_real
+    except ValueError:
+        return False
+
+
+def display_path(path):
+    try:
+        if is_within(path, H):
+            return os.path.relpath(path, H)
+    except Exception:
+        pass
+    return path
+
 
 def human(n):
+    n = float(n)
     for u in ["B", "K", "M", "G"]:
-        if n < 1024: return f"{n:.0f}{u}"
-        n /= 1024
-    return f"{n:.0f}T"
+        if n < 1024:
+            return "{:.0f}{}".format(n, u)
+        n /= 1024.0
+    return "{:.0f}T".format(n)
 
-def du(p):
-    t = 0
-    for r, _, fs in os.walk(p):
-        for f in fs:
-            try: t += os.path.getsize(os.path.join(r, f))
-            except OSError: pass
-    return t
 
-def md_count(p):
-    return sum(1 for r, _, fs in os.walk(p) if "/.git" not in r for f in fs if f.endswith(".md"))
+def fmt_date(ts):
+    try:
+        return time.strftime("%Y-%m-%d", time.localtime(ts))
+    except Exception:
+        return "-"
 
-def mtime(p):
-    try: return time.strftime("%m-%d %H:%M", time.localtime(os.path.getmtime(p)))
-    except OSError: return "-"
+
+def fmt_mtime(ts):
+    try:
+        return time.strftime("%m-%d %H:%M", time.localtime(ts))
+    except Exception:
+        return "-"
+
+
+def atomic_write_text(path, content):
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".mem-tmp-", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def run_cmd(argv, cwd=None, timeout=None):
+    try:
+        return subprocess.run(
+            argv,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            shell=False,
+        )
+    except FileNotFoundError:
+        return None
+
+
+def resolve_config_path(raw_path):
+    """Resolve a path from config.json relative to CONF_DIR (never CWD)."""
+    expanded = x(raw_path)
+    if not os.path.isabs(expanded):
+        expanded = os.path.abspath(os.path.join(CONF_DIR, expanded))
+    return expanded
+
+
+def has_symlink_root(expanded):
+    """Return True if expanded itself is a symlink, or has a symlink hop inside HOME."""
+    if os.path.islink(expanded):
+        return True
+    norm_exp = os.path.normpath(expanded)
+    norm_h = os.path.normpath(H)
+    try:
+        if os.path.commonpath([norm_exp, norm_h]) == norm_h and norm_exp != norm_h:
+            rel = os.path.relpath(norm_exp, norm_h)
+            cur = norm_h
+            for seg in rel.split(os.sep):
+                if not seg or seg == ".":
+                    continue
+                cur = os.path.join(cur, seg)
+                if os.path.islink(cur):
+                    return True
+    except ValueError:
+        pass
+    return False
+
+
+def grok_toml_permission_state(s):
+    """Check whether a Grok config.toml already declares permission or cannot be safely auto-edited."""
+    if not s.strip():
+        return "absent"
+    try:
+        import tomllib  # Python 3.11+
+    except ImportError:
+        tomllib = None
+    if tomllib is not None:
+        try:
+            parsed = tomllib.loads(s)
+        except Exception:
+            return "invalid"
+        if isinstance(parsed, dict) and "permission" in parsed:
+            return "exists"
+        return "absent"
+    if re.search(
+        r"""^[ \t]*\[[ \t]*(?:["']permission["']|permission)(?:[ \t]*\.[ \t]*[^\]]+)?[ \t]*\]""",
+        s,
+        re.M,
+    ):
+        return "exists"
+    if re.search(r"""^[ \t]*(?:["']permission["']|permission)[ \t]*(?:\.|=)""", s, re.M):
+        return "exists"
+    # On Python < 3.11 without tomllib, avoid blindly appending to non-empty existing TOML files
+    return "unverified"
+
+
+def escape_rg_glob(rel_path):
+    """Escape glob metacharacters for ripgrep --glob patterns."""
+    return re.sub(r"([*?\[\]{}\\])", r"\\\1", rel_path)
+
+
+def is_safe_autodiscovered_dir(pat, found):
+    """Ensure an auto-discovered directory contains no symlink hop below the pattern's static anchor."""
+    exp_pat = x(pat)
+    m = re.search(r"[*?\[\]]", exp_pat)
+    if m:
+        prefix = exp_pat[: m.start()].rstrip(os.sep)
+        if not prefix:
+            prefix = os.sep
+        if not os.path.isdir(prefix):
+            prefix = os.path.dirname(prefix)
+    else:
+        prefix = os.path.dirname(exp_pat)
+    if not prefix or not os.path.isdir(prefix):
+        return False
+    anchor_real = os.path.realpath(prefix)
+    rel = os.path.relpath(found, prefix)
+    if rel == "." or rel.startswith(".." + os.sep) or rel == "..":
+        return False
+    cur = prefix
+    for seg in rel.split(os.sep):
+        if not seg or seg == ".":
+            continue
+        cur = os.path.join(cur, seg)
+        if os.path.islink(cur):
+            return False
+    found_real = os.path.realpath(found)
+    return is_within(found_real, anchor_real)
+
+
+def safe_read_lines(real_path, root_real):
+    """Read a regular file inside root_real safely via dir_fd traversal with O_NOFOLLOW."""
+    if not real_path or not root_real or "\x00" in real_path or "\x00" in root_real:
+        return None
+    if not is_within(real_path, root_real):
+        return None
+    rel = os.path.relpath(real_path, root_real)
+    parts = [p for p in rel.split(os.sep) if p and p != "."]
+    if not parts or any(p == ".." for p in parts):
+        return None
+    dir_flags = os.O_RDONLY
+    if hasattr(os, "O_DIRECTORY"):
+        dir_flags |= os.O_DIRECTORY
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    cur_fd = None
+    file_fd = None
+    try:
+        cur_fd = os.open(root_real, dir_flags | nofollow)
+        for seg in parts[:-1]:
+            nxt = os.open(seg, dir_flags | nofollow, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = nxt
+        file_fd = os.open(parts[-1], os.O_RDONLY | nofollow, dir_fd=cur_fd)
+        os.close(cur_fd)
+        cur_fd = None
+        st = os.fstat(file_fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        fh = os.fdopen(file_fd, "r", encoding="utf-8-sig", errors="replace")
+        file_fd = None
+        with fh:
+            text = fh.read()
+        return text.splitlines()
+    except (OSError, ValueError):
+        return None
+    finally:
+        if cur_fd is not None:
+            try:
+                os.close(cur_fd)
+            except OSError:
+                pass
+        if file_fd is not None:
+            try:
+                os.close(file_fd)
+            except OSError:
+                pass
+
 
 def load_conf():
-    try: return json.load(open(CONF, encoding="utf-8"))
-    except (OSError, ValueError): return None
+    try:
+        with open(CONF, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None
 
-def need_conf():
+
+def need_conf(as_json=False):
     c = load_conf()
-    if not c or not c.get("agents"):
-        print(UNCONFIGURED.format(known=", ".join(REGISTRY)))
+    if not c or not isinstance(c, dict) or not c.get("agents"):
+        msg = UNCONFIGURED.format(known=", ".join(REGISTRY))
+        if as_json:
+            print(json.dumps({"ok": False, "error": "unconfigured", "message": msg.strip()}, ensure_ascii=False, indent=2))
+        else:
+            print(msg)
         sys.exit(2)
     return c
 
-def stores(c, only=None):
-    return {k: v for k, v in c.get("stores", {}).items()
-            if os.path.isdir(v["path"]) and (not only or v["agent"] in only)}
-
-def codex_root(c, only=None):
-    for v in stores(c, only).values():
-        if v["agent"] == "codex": return v["path"]
-    return None
 
 def load_aliases():
-    a = {}
+    aliases = {}
+    warnings = []
+    if not os.path.exists(ALIAS_FILE):
+        return aliases, warnings
     try:
-        for line in open(ALIAS_FILE, encoding="utf-8"):
-            line = line.strip()
-            if not line or line.startswith("#"): continue
-            parts = line.split("\t")
-            if len(parts) >= 2:
-                a[parts[0]] = [parts[0]] + [w for w in parts[1].split("|") if w]
-    except OSError: pass
-    return a
+        with open(ALIAS_FILE, encoding="utf-8", errors="replace") as fh:
+            for lineno, raw in enumerate(fh, 1):
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                parts = line.split("\t")
+                if len(parts) < 2 or not parts[0].strip():
+                    warnings.append(
+                        L(
+                            "aliases.tsv 第 {} 行格式无效（需用 Tab 分隔）".format(lineno),
+                            "aliases.tsv line {} invalid (expected tab-separated)".format(lineno),
+                        )
+                    )
+                    continue
+                key = parts[0].strip()
+                vals = [w.strip() for w in parts[1].split("|") if w.strip()]
+                if vals:
+                    aliases[key] = [key] + vals
+    except OSError as exc:
+        warnings.append(L("无法读取别名文件: {}".format(exc), "Cannot read aliases file: {}".format(exc)))
+    return aliases, warnings
 
-# ---------- init: ask the owner first, then locate stores ----------
 
-def cmd_init(agents, extra_paths):
+# ---------- unified authorization, store resolution & file discovery ----------
+
+
+def get_agent_discovery_mode(conf, agent):
+    """Legacy v1 configs without 'discovery' default to 'explicit' so scope never silently widens."""
+    per_agent = conf.get("agent_discovery", {})
+    if isinstance(per_agent, dict) and agent in per_agent:
+        mode = per_agent[agent]
+        if mode in ("explicit", "auto", "hybrid"):
+            return mode
+    global_mode = conf.get("discovery", "explicit")
+    if global_mode in ("explicit", "auto", "hybrid"):
+        return global_mode
+    return "explicit"
+
+
+def make_store_label(agent, path, existing_keys):
+    label = agent
+    if agent == "claude":
+        parent_name = os.path.basename(os.path.dirname(path))
+        tail = [seg for seg in parent_name.split("-") if seg]
+        suffix = (tail[-1] if tail else parent_name)[:16]
+        label = "claude:" + suffix
+    k, i = label, 2
+    while k in existing_keys:
+        k = "{}{}".format(label, i)
+        i += 1
+    return k
+
+
+def resolve_stores(conf, only=None):
+    """Return (active_stores_list, warnings).
+
+    Enforces:
+    - only (--agent) filter BEFORE scanning
+    - disabled stores always excluded and never resurrected by auto-discovery
+    - canonical realpath deduplication
+    - legacy v1 configs stay explicit (never silently widen)
+    """
+    active = []
+    warnings = []
+    seen_real = {}
+    disabled_reals = set()
+
+    conf_agents = list(conf.get("agents", []))
+    conf_agents_set = set(conf_agents)
+    raw_stores = conf.get("stores", {})
+    if not isinstance(raw_stores, dict):
+        raw_stores = {}
+
+    # Pass 0: collect all disabled canonical paths first so parent stores cannot expose disabled subtrees
+    for key, meta in raw_stores.items():
+        if not isinstance(meta, dict):
+            continue
+        raw_path = meta.get("path", "")
+        if not raw_path or not meta.get("disabled"):
+            continue
+        expanded = resolve_config_path(raw_path)
+        disabled_reals.add(os.path.realpath(expanded))
+
+    # 1. Process explicit stores in config.json
+    for key, meta in raw_stores.items():
+        if not isinstance(meta, dict):
+            continue
+        agent = meta.get("agent", "")
+        raw_path = meta.get("path", "")
+        if not raw_path:
+            continue
+        if meta.get("disabled"):
+            continue
+        if agent not in conf_agents_set:
+            warnings.append(
+                L(
+                    "记忆目录所属工具不在共享名单中（已跳过）: {} ({})".format(key, agent or "?"),
+                    "Store agent not in sharing list (skipped): {} ({})".format(key, agent or "?"),
+                )
+            )
+            continue
+        if only and agent not in only:
+            continue
+        expanded = resolve_config_path(raw_path)
+        if has_symlink_root(expanded):
+            warnings.append(
+                L(
+                    "已拒绝符号链接记忆根目录（防止目标重定向）: {} ({})".format(key, raw_path),
+                    "Refused symlinked memory store root (prevents redirection): {} ({})".format(key, raw_path),
+                )
+            )
+            continue
+        real = os.path.realpath(expanded)
+        if any(is_within(real, dr) for dr in disabled_reals):
+            continue
+        if not os.path.exists(expanded):
+            warnings.append(
+                L(
+                    "记忆目录不存在（已跳过）: {} ({})".format(key, raw_path),
+                    "Store directory missing (skipped): {} ({})".format(key, raw_path),
+                )
+            )
+            continue
+        if not os.path.isdir(expanded) or not os.access(expanded, os.R_OK | os.X_OK):
+            warnings.append(
+                L(
+                    "记忆目录不可读取（已跳过）: {} ({})".format(key, raw_path),
+                    "Store directory unreadable (skipped): {} ({})".format(key, raw_path),
+                )
+            )
+            continue
+        if real in seen_real:
+            warnings.append(
+                L(
+                    "记忆目录重复登记（已去重）: {} 与 {}".format(key, seen_real[real]),
+                    "Duplicate store path (deduplicated): {} and {}".format(key, seen_real[real]),
+                )
+            )
+            continue
+        seen_real[real] = key
+        archived = bool(meta.get("archived", False))
+        weight = meta.get("weight")
+        if weight is None:
+            weight = 0.35 if archived else 1.0
+        else:
+            try:
+                weight = max(0.05, float(weight))
+            except (TypeError, ValueError):
+                weight = 0.35 if archived else 1.0
+        active.append(
+            {
+                "key": key,
+                "agent": agent,
+                "path": expanded,
+                "real": real,
+                "archived": archived,
+                "weight": weight,
+                "source": "config",
+                "disabled_reals": disabled_reals,
+            }
+        )
+
+    # 2. Dynamic discovery for agents whose mode is 'auto' or 'hybrid'
+    used_keys = set(raw_stores.keys()) | set(s["key"] for s in active)
+    for agent in conf_agents:
+        if only and agent not in only:
+            continue
+        mode = get_agent_discovery_mode(conf, agent)
+        if mode not in ("auto", "hybrid"):
+            continue
+        reg = REGISTRY.get(agent)
+        if not reg:
+            continue
+        for pat in reg.get("memory", []):
+            for found in sorted(glob.glob(x(pat))):
+                if not is_safe_autodiscovered_dir(pat, found) or has_symlink_root(found):
+                    warnings.append(
+                        L(
+                            "自动发现已跳过符号链接目录: {}".format(display_path(found)),
+                            "Auto-discovery skipped symlinked directory: {}".format(display_path(found)),
+                        )
+                    )
+                    continue
+                if not os.path.isdir(found) or not os.access(found, os.R_OK | os.X_OK):
+                    continue
+                real = os.path.realpath(found)
+                if any(is_within(real, dr) for dr in disabled_reals) or real in seen_real:
+                    continue
+                key = make_store_label(agent, found, used_keys)
+                used_keys.add(key)
+                seen_real[real] = key
+                active.append(
+                    {
+                        "key": key,
+                        "agent": agent,
+                        "path": found,
+                        "real": real,
+                        "archived": False,
+                        "weight": 1.0,
+                        "source": "auto",
+                        "disabled_reals": disabled_reals,
+                    }
+                )
+
+    return active, warnings
+
+
+def classify_layer(agent, root_real, file_real):
+    rel = os.path.relpath(file_real, root_real).replace(os.sep, "/")
+    base = os.path.basename(rel)
+    if agent == "codex":
+        if rel in ("MEMORY.md", "memory_summary.md"):
+            return "L0"
+        if rel == "raw_memories.md":
+            return "L3"
+        if rel == "extensions" or rel.startswith("extensions/"):
+            return "L4"
+        if rel.startswith("rollout_summaries/"):
+            return "L2"
+        return "L1"
+    if base in ("MEMORY.md", "memory_summary.md"):
+        return "L0"
+    return "L1"
+
+
+def allowed_layers(raw=False, deep=False):
+    layers = {"L0", "L1", "L2"}
+    if raw:
+        layers.add("L3")
+    if deep:
+        layers.add("L4")
+    return layers
+
+
+def discover_files(store_list, raw=False, deep=False, include_all_layers=False):
+    """Walk authorized stores and return (files_list, by_real_map, warnings).
+
+    Enforces:
+    - regular .md files only
+    - no symlink escape outside store root
+    - layer classification before layer filtering
+    """
+    allowed = allowed_layers(raw=raw, deep=deep)
+    files = []
+    by_real = {}
+    warnings = []
+
+    for st in store_list:
+        root_real = st["real"]
+        disabled_reals = st.get("disabled_reals") or set()
+
+        def _onerror(err):
+            warnings.append(
+                L(
+                    "扫描子目录失败（已跳过）: {}".format(err),
+                    "Failed to scan subdirectory (skipped): {}".format(err),
+                )
+            )
+
+        for cur_root, dirs, names in os.walk(root_real, followlinks=False, onerror=_onerror):
+            # Prune .git, disabled subdirectories, and symlinks to directories
+            kept_dirs = []
+            for d in sorted(dirs):
+                if d == ".git":
+                    continue
+                d_full = os.path.join(cur_root, d)
+                if os.path.islink(d_full):
+                    d_real = os.path.realpath(d_full)
+                    if not is_within(d_real, root_real):
+                        warnings.append(
+                            L(
+                                "已跳过越界符号链接目录: {}".format(display_path(d_full)),
+                                "Skipped out-of-root symlink directory: {}".format(display_path(d_full)),
+                            )
+                        )
+                    continue
+                d_real = os.path.realpath(d_full)
+                if any(is_within(d_real, dr) for dr in disabled_reals):
+                    continue
+                kept_dirs.append(d)
+            dirs[:] = kept_dirs
+
+            for fn in sorted(names):
+                if not fn.lower().endswith(".md"):
+                    continue
+                full = os.path.join(cur_root, fn)
+                try:
+                    lst = os.lstat(full)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(lst.st_mode):
+                    real = os.path.realpath(full)
+                    if not is_within(real, root_real):
+                        warnings.append(
+                            L(
+                                "已跳过越界符号链接文件: {}".format(display_path(full)),
+                                "Skipped out-of-root symlink file: {}".format(display_path(full)),
+                            )
+                        )
+                        continue
+                    try:
+                        fst = os.stat(real)
+                    except OSError:
+                        continue
+                    if not stat.S_ISREG(fst.st_mode):
+                        continue
+                    st_info = fst
+                else:
+                    if not stat.S_ISREG(lst.st_mode):
+                        continue
+                    real = os.path.realpath(full)
+                    if not is_within(real, root_real):
+                        continue
+                    st_info = lst
+
+                if any(is_within(real, dr) for dr in disabled_reals):
+                    continue
+                if real in by_real:
+                    continue
+                layer = classify_layer(st["agent"], root_real, real)
+                if not include_all_layers and layer not in allowed:
+                    continue
+                rec = {
+                    "real": real,
+                    "display": display_path(real),
+                    "rel": os.path.relpath(real, root_real).replace(os.sep, "/"),
+                    "store": st["key"],
+                    "store_real": root_real,
+                    "agent": st["agent"],
+                    "layer": layer,
+                    "size": st_info.st_size,
+                    "mtime": st_info.st_mtime,
+                    "archived": st["archived"],
+                    "weight": st["weight"],
+                }
+                files.append(rec)
+                by_real[real] = rec
+
+    return files, by_real, warnings
+
+
+def parse_only(conf, s, as_json=False):
+    if s is None:
+        return None
+    only = set(a.strip() for a in s.split(",") if a.strip())
+    if not only:
+        msg = L(
+            "--agent 过滤参数不能为空。当前名单: {}".format(", ".join(conf["agents"])),
+            "--agent filter cannot be empty. Current list: {}".format(", ".join(conf["agents"])),
+        )
+        if as_json:
+            print(json.dumps({"ok": False, "error": "invalid_agent", "message": msg}, ensure_ascii=False, indent=2))
+        else:
+            print(msg, file=sys.stderr)
+        sys.exit(1)
+    bad = only - set(conf["agents"])
+    if bad:
+        msg = L(
+            "不在共享名单里: {}。当前名单: {}".format(", ".join(sorted(bad)), ", ".join(conf["agents"])),
+            "Not in the sharing list: {}. Current list: {}".format(", ".join(sorted(bad)), ", ".join(conf["agents"])),
+        )
+        if as_json:
+            print(json.dumps({"ok": False, "error": "invalid_agent", "message": msg}, ensure_ascii=False, indent=2))
+        else:
+            print(msg, file=sys.stderr)
+        sys.exit(1)
+    return only
+
+
+# ---------- Markdown parsing (fences, nested headings, titles, archive hint) ----------
+
+
+def parse_markdown(lines):
+    """Parse Markdown into headings and sections, ignoring headings inside fenced code blocks."""
+    headings = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+
+    for idx, line in enumerate(lines, 1):
+        fm = FENCE_RE.match(line)
+        if fm:
+            marker = fm.group(1)
+            rest = fm.group(2).strip()
+            if not in_fence:
+                if marker[0] == "`" and "`" in rest:
+                    pass
+                else:
+                    in_fence = True
+                    fence_char = marker[0]
+                    fence_len = len(marker)
+                    continue
+            else:
+                if marker[0] == fence_char and len(marker) >= fence_len and not rest:
+                    in_fence = False
+                    fence_char = ""
+                    fence_len = 0
+                    continue
+        if in_fence:
+            continue
+        hm = HEADING_RE.match(line)
+        if hm:
+            level = len(hm.group(1))
+            raw_title = (hm.group(2) or "").strip()
+            title = HEADING_CLOSE_RE.sub("", raw_title).strip()
+            headings.append(
+                {
+                    "line": idx,
+                    "level": level,
+                    "title": title,
+                    "raw": line.rstrip(),
+                }
+            )
+
+    total_lines = len(lines)
+    # Build heading path and subtree_end_line for each heading
+    stack = []
+    for i, h in enumerate(headings):
+        while stack and stack[-1]["level"] >= h["level"]:
+            stack.pop()
+        h["path"] = [p["title"] for p in stack] + [h["title"]]
+        stack.append(h)
+
+        # Leaf end: line before next heading of any level
+        h["leaf_end"] = headings[i + 1]["line"] - 1 if i + 1 < len(headings) else total_lines
+
+        # Subtree end: line before next heading of level <= current level
+        sub_end = total_lines
+        for j in range(i + 1, len(headings)):
+            if headings[j]["level"] <= h["level"]:
+                sub_end = headings[j]["line"] - 1
+                break
+        h["subtree_end"] = sub_end
+
+    # Extract file title (first heading or frontmatter description)
+    file_title = ""
+    if headings and headings[0]["title"]:
+        file_title = headings[0]["title"][:80]
+    else:
+        for line in lines[:20]:
+            if line.lower().startswith("description:"):
+                file_title = line[12:].strip().strip('"').strip("'")[:80]
+                break
+
+    # Weak archive hint from header only (does NOT auto-bury)
+    head_text = "\n".join(lines[:8])
+    suspected_archive = bool(ARCHIVE_HINT_RE.search(head_text))
+
+    return {
+        "headings": headings,
+        "title": file_title,
+        "total_lines": total_lines,
+        "suspected_archive": suspected_archive,
+    }
+
+
+def section_for_line(headings, line_no, scope_max_level=2):
+    """Find the logical section (top-level / <= scope_max_level) and immediate heading for line_no."""
+    if not headings:
+        return None, None
+    # Binary search / linear reverse scan (headings list is sorted by line)
+    lo, hi = 0, len(headings) - 1
+    immediate = None
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if headings[mid]["line"] <= line_no:
+            immediate = headings[mid]
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    if immediate is None:
+        return None, None
+
+    # Find enclosing logical section (prefer heading with level <= scope_max_level)
+    idx = lo - 1
+    logical = immediate
+    for k in range(idx, -1, -1):
+        if headings[k]["level"] <= scope_max_level:
+            logical = headings[k]
+            break
+    return logical, immediate
+
+
+# ---------- Term groups & search backends (rg --json -i -F + pure Python) ----------
+
+
+def build_term_groups(words, aliases):
+    groups = []
+    for w in words:
+        variants = [w]
+        wl = w.casefold()
+        for k, vs in aliases.items():
+            if wl == k.casefold() or any(wl == v.casefold() for v in vs):
+                variants.extend(vs)
+        seen = set()
+        dedup = []
+        for v in variants:
+            vl = v.casefold()
+            if vl and vl not in seen:
+                seen.add(vl)
+                dedup.append(v)
+        groups.append(
+            {
+                "query": w,
+                "query_cf": wl,
+                "variants": dedup,
+                "variants_cf": [v.casefold() for v in dedup],
+            }
+        )
+    return groups
+
+
+def scan_store_python(store_files, groups):
+    """Reference literal scanner (case-insensitive substring match). Always available."""
+    hits_by_file = {}
+    warnings = []
+    for rec in store_files:
+        lines = safe_read_lines(rec["real"], rec["store_real"])
+        if lines is None:
+            warnings.append(
+                L(
+                    "无法读取文件（已跳过）: {}".format(rec["display"]),
+                    "Cannot read file (skipped): {}".format(rec["display"]),
+                )
+            )
+            continue
+        matched_lines = []
+        for lineno, line in enumerate(lines, 1):
+            lcf = line.casefold()
+            g_ids = []
+            exact_ids = []
+            for gi, grp in enumerate(groups):
+                hit_grp = False
+                for vi, vcf in enumerate(grp["variants_cf"]):
+                    if vcf in lcf:
+                        hit_grp = True
+                        if vi == 0:
+                            exact_ids.append(gi)
+                        break
+                if hit_grp:
+                    g_ids.append(gi)
+            if g_ids:
+                matched_lines.append((lineno, line, g_ids, exact_ids))
+        if matched_lines:
+            hits_by_file[rec["real"]] = (rec, lines, matched_lines)
+    return hits_by_file, warnings
+
+
+def scan_store_rg(store, store_files, by_real, groups, raw=False, deep=False):
+    """Fast literal scanner using rg --json -i -F --no-ignore --hidden.
+
+    Excludes restricted L3/L4 layers at scan time AND strictly validates every returned path against by_real.
+    Returns (hits_by_file, warnings, ok_bool).
+    """
+    all_variants = []
+    seen = set()
+    for grp in groups:
+        for v in grp["variants"]:
+            vcf = v.casefold()
+            if vcf not in seen:
+                seen.add(vcf)
+                all_variants.append(v)
+    if not all_variants:
+        return {}, [], True
+
+    argv = [
+        "rg",
+        "--json",
+        "-i",
+        "-F",
+        "--no-ignore",
+        "--hidden",
+        "--glob",
+        "*.md",
+        "--glob",
+        "!.git/**",
+    ]
+    if store["agent"] == "codex":
+        if not raw:
+            argv.extend(["--glob", "!/raw_memories.md"])
+        if not deep:
+            argv.extend(["--glob", "!/extensions/**"])
+    for dr in sorted(store.get("disabled_reals") or set()):
+        if dr != store["real"] and is_within(dr, store["real"]):
+            rel_dr = os.path.relpath(dr, store["real"]).replace(os.sep, "/")
+            argv.extend(["--glob", "!/{}/**".format(escape_rg_glob(rel_dr))])
+    for v in all_variants:
+        argv.extend(["-e", v])
+    argv.extend(["--", "."])
+
+    proc = run_cmd(argv, cwd=store["real"])
+    if proc is None:
+        return {}, [], False
+    # rg exit codes: 0 = matches, 1 = no matches, 2 = error
+    if proc.returncode not in (0, 1):
+        return {}, [
+            L(
+                "ripgrep 扫描 {} 出错，已自动回退到纯 Python 扫描".format(store["key"]),
+                "ripgrep failed on {}; falling back to pure Python scan".format(store["key"]),
+            )
+        ], False
+
+    candidate_reals = set()
+    for raw_line in proc.stdout.splitlines():
+        if not raw_line:
+            continue
+        try:
+            ev = json.loads(raw_line)
+        except ValueError:
+            continue
+        if ev.get("type") != "match":
+            continue
+        pdata = ev.get("data", {}).get("path", {})
+        fpath = pdata.get("text")
+        if not fpath:
+            continue
+        real = os.path.realpath(os.path.join(store["real"], fpath))
+        if real in by_real:
+            candidate_reals.add(real)
+
+    # Re-read only candidate files safely for exact line numbers, Markdown sections, and identical group accounting
+    cand_files = [by_real[r] for r in sorted(candidate_reals)]
+    hits_by_file, warnings = scan_store_python(cand_files, groups)
+    return hits_by_file, warnings, True
+
+
+def score_and_build_hits(hits_by_file, groups, now_ts, since_days=None, strict_and=False):
+    """Score matched files/sections with logical-section AND scope for large multi-topic files."""
+    total_groups = len(groups)
+    results = []
+
+    for real, (rec, lines, matched_lines) in hits_by_file.items():
+        if since_days is not None and (now_ts - rec["mtime"]) > since_days * 86400:
+            continue
+
+        md = parse_markdown(lines)
+        headings = md["headings"]
+        is_multi_topic = rec["size"] > LARGE_FILE_BYTES and len(headings) >= 2
+
+        # Choose logical section level for multi-topic files (e.g. level 1 if file has # Task Groups, else <= 2)
+        scope_level = 2
+        if is_multi_topic:
+            has_h1 = sum(1 for h in headings if h["level"] == 1) >= 2
+            scope_level = 1 if has_h1 else 2
+
+        # Group matched lines into units: logical sections for large multi-topic files, or whole file otherwise
+        units = {}
+        for lineno, ltext, g_ids, exact_ids in matched_lines:
+            if is_multi_topic:
+                logical, immediate = section_for_line(headings, lineno, scope_max_level=scope_level)
+                if logical is not None:
+                    ukey = ("sec", logical["line"])
+                    utitle = " > ".join(logical["path"])
+                    ustart = logical["line"]
+                    uend = logical["subtree_end"]
+                else:
+                    ukey = ("preamble", 1)
+                    utitle = md["title"] or "(preamble)"
+                    ustart = 1
+                    uend = headings[0]["line"] - 1 if headings else md["total_lines"]
+            else:
+                ukey = ("file", 1)
+                utitle = md["title"]
+                ustart = 1
+                uend = md["total_lines"]
+
+            u = units.get(ukey)
+            if u is None:
+                u = {
+                    "section_title": utitle,
+                    "section_start": ustart,
+                    "section_end": uend,
+                    "is_section_unit": is_multi_topic,
+                    "group_set": set(),
+                    "exact_set": set(),
+                    "lines": [],
+                }
+                units[ukey] = u
+            u["group_set"].update(g_ids)
+            u["exact_set"].update(exact_ids)
+            u["lines"].append((lineno, ltext, g_ids, exact_ids))
+
+        # Score each unit; for multi-topic files keep top 2 units per file so one mega-file doesn't drown others
+        file_units = []
+        age_days = max(0.0, (now_ts - rec["mtime"]) / 86400.0)
+        recency_bonus = 0.5 / (1.0 + age_days / 90.0)
+        layer_boost = {"L0": 1.2, "L1": 0.8, "L2": 0.4, "L3": 0.1, "L4": 0.0}.get(rec["layer"], 0.0)
+
+        for u in units.values():
+            covered = len(u["group_set"])
+            full = covered == total_groups
+            if strict_and and not full:
+                continue
+            exact_cnt = len(u["exact_set"])
+            title_cf = (u["section_title"] + " " + md["title"]).casefold()
+            title_match = any(
+                any(vcf in title_cf for vcf in grp["variants_cf"])
+                for grp in groups
+            )
+            # Pick best representative snippet lines (prefer lines covering most groups)
+            sorted_lines = sorted(
+                u["lines"],
+                key=lambda item: (len(item[2]), len(item[3]), -item[0]),
+                reverse=True,
+            )
+            best_lines = sorted(sorted_lines[:3], key=lambda item: item[0])
+
+            raw_score = (
+                covered * 10.0
+                + exact_cnt * 2.0
+                + (2.0 if title_match else 0.0)
+                + min(len(u["lines"]), 5) * 0.3
+                + layer_boost
+                + recency_bonus
+            )
+            final_score = round(raw_score * rec["weight"], 4)
+
+            file_units.append(
+                {
+                    "path": rec["display"],
+                    "real": rec["real"],
+                    "store": rec["store"],
+                    "agent": rec["agent"],
+                    "layer": rec["layer"],
+                    "size": rec["size"],
+                    "mtime": rec["mtime"],
+                    "date": fmt_date(rec["mtime"]),
+                    "archived": rec["archived"],
+                    "suspected_archive": md["suspected_archive"] and not rec["archived"],
+                    "weight": rec["weight"],
+                    "title": md["title"],
+                    "section": u["section_title"] if u["is_section_unit"] else "",
+                    "section_start": u["section_start"],
+                    "section_end": u["section_end"],
+                    "covered_groups": covered,
+                    "total_groups": total_groups,
+                    "full_coverage": full,
+                    "score": final_score,
+                    "match_count": len(u["lines"]),
+                    "snippets": [
+                        {"line": ln, "text": txt.strip()[:140]}
+                        for ln, txt, _, _ in best_lines
+                    ],
+                }
+            )
+
+        file_units.sort(
+            key=lambda r: (r["full_coverage"], r["score"], r["mtime"], r["path"]),
+            reverse=True,
+        )
+        results.extend(file_units[:2] if is_multi_topic else file_units[:1])
+
+    results.sort(
+        key=lambda r: (r["full_coverage"], r["score"], r["mtime"], r["path"]),
+        reverse=True,
+    )
+    return results
+
+
+# ---------- Core commands (structured results + CLI presentation) ----------
+
+
+def cmd_init(args):
+    agents = [s.strip() for s in args.agents.split(",") if s.strip()]
+    extra_paths = {}
+    for item in args.path or []:
+        if "=" not in item:
+            print(L("--path 需使用 名字=目录 格式: {}".format(item), "--path expects name=dir: {}".format(item)), file=sys.stderr)
+            sys.exit(1)
+        k, v = item.split("=", 1)
+        extra_paths[k.strip()] = v.strip()
+
     unknown = [a for a in agents if a not in REGISTRY and a not in extra_paths]
     if unknown:
-        print(L(f"不认识的工具: {', '.join(unknown)}", f"Unknown agents: {', '.join(unknown)}"))
-        print(L(f"已知: {', '.join(REGISTRY)}。其他工具请用 --path 名字=记忆目录",
-                f"Known: {', '.join(REGISTRY)}. For others use --path name=memory_dir"))
+        print(L("不认识的工具: {}".format(", ".join(unknown)), "Unknown agents: {}".format(", ".join(unknown))), file=sys.stderr)
+        print(
+            L(
+                "已知: {}。其他工具请用 --path 名字=记忆目录".format(", ".join(REGISTRY)),
+                "Known: {}. For others use --path name=memory_dir".format(", ".join(REGISTRY)),
+            ),
+            file=sys.stderr,
+        )
         sys.exit(1)
-    conf = {"agents": agents, "stores": {}}
-    print(L("按主人给的名单查找记忆目录：\n", "Looking for memory stores of the listed agents:\n"))
+
+    discovery_mode = args.discovery or "auto"
+    agent_discovery = {}
+    for a in agents:
+        if a in extra_paths:
+            agent_discovery[a] = "hybrid" if discovery_mode == "hybrid" else "explicit"
+        else:
+            agent_discovery[a] = discovery_mode
+
+    conf = {
+        "schema_version": 2,
+        "discovery": discovery_mode,
+        "agent_discovery": agent_discovery,
+        "agents": agents,
+        "stores": {},
+    }
+
+    print(L("按主人给的名单查找记忆目录（发现模式: {}）：\n".format(discovery_mode), "Looking for memory stores (discovery: {}):\n".format(discovery_mode)))
     for a in agents:
         found = []
-        pats = [extra_paths[a]] if a in extra_paths else REGISTRY[a]["memory"]
-        for pat in pats:
-            for p in sorted(glob.glob(x(pat))):
-                if os.path.isdir(p) and md_count(p) > 0: found.append(p)
+        if a in extra_paths:
+            # Explicit --path is resolved to a deterministic absolute path (never stored relative to CWD)
+            p = os.path.abspath(x(extra_paths[a]))
+            if has_symlink_root(p):
+                print(
+                    L(
+                        "拒绝符号链接路径: {}（请传入真实记忆目录路径）".format(extra_paths[a]),
+                        "Refused symlinked --path: {} (pass the real memory directory path)".format(extra_paths[a]),
+                    ),
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            if os.path.isdir(p):
+                found.append(p)
+        else:
+            for pat in REGISTRY[a]["memory"]:
+                for p in sorted(glob.glob(x(pat))):
+                    if not is_safe_autodiscovered_dir(pat, p) or has_symlink_root(p):
+                        continue
+                    if os.path.isdir(p):
+                        # Include dirs that have at least one regular md file inside root
+                        st_files, _, _ = discover_files(
+                            [{"key": a, "agent": a, "path": p, "real": os.path.realpath(p), "archived": False, "weight": 1.0}],
+                            raw=False,
+                            deep=False,
+                        )
+                        if st_files:
+                            found.append(p)
         if not found:
-            print(L(f"  {a:9} 没有记忆目录（只参与读取别人的记忆）",
-                    f"  {a:9} no memory store (it can still read the others)"))
+            print(
+                L(
+                    "  {:11} 没有记忆目录（只参与读取别人的记忆）".format(a),
+                    "  {:11} no memory store (reads others only)".format(a),
+                )
+            )
             continue
         for p in found:
-            label = a
-            if a == "claude":
-                label = "claude:" + os.path.basename(os.path.dirname(p)).split("-")[-1][:16]
-            k, i = label, 2
-            while k in conf["stores"]: k, i = f"{label}{i}", i + 1
-            conf["stores"][k] = {"agent": a, "path": p}
-            print(f"  {a:9} {md_count(p):>5} {L('个 md', 'md files')}  {human(du(p)):>6}  {p}")
-    os.makedirs(CONF_DIR, exist_ok=True)
-    json.dump(conf, open(CONF, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
-    print(L(f"\n已写入 {CONF}", f"\nSaved to {CONF}"))
+            key = make_store_label(a, p, conf["stores"])
+            conf["stores"][key] = {"agent": a, "path": p}
+            st_files, _, _ = discover_files(
+                [{"key": key, "agent": a, "path": p, "real": os.path.realpath(p), "archived": False, "weight": 1.0}],
+                raw=False,
+                deep=False,
+            )
+            total_sz = sum(f["size"] for f in st_files)
+            print("  {:11} {:>5} {}  {:>6}  {}".format(a, len(st_files), L("个 md", "md files"), human(total_sz), p))
+
+    atomic_write_text(CONF, json.dumps(conf, ensure_ascii=False, indent=2) + "\n")
+    print(L("\n已写入 {}".format(CONF), "\nSaved to {}".format(CONF)))
     print(L("请把上面的清单给主人过目。确认无误后：", "Show the list above to the owner. Once confirmed:"))
     print(L("  mem install          预览会改动哪些文件", "  mem install          preview which files will change"))
     print(L("  mem install --apply  真正写入", "  mem install --apply  write for real"))
 
-# ---------- install: write the rules into each agent ----------
 
-def cmd_install(apply):
-    c = need_conf()
+def cmd_install(args):
+    conf = need_conf()
+    apply = bool(args.apply)
     tag = L("[改]", "[write]") if apply else L("[预演]", "[dry-run]")
     if not shutil.which("mem"):
-        print(L("注意：mem 不在 PATH 上，各工具会找不到它。先把本脚本放进 PATH 里的某个目录。\n",
-                "Note: mem is not on PATH, so agents won't find it. Put this script in a directory on PATH first.\n"))
-    print(L("=== 指令块（mem:begin/end 之间，重跑只替换不重复）===",
-            "=== Rule block (between mem:begin/end; re-running replaces, never duplicates) ==="))
-    for a in c["agents"]:
+        print(
+            L(
+                "注意：mem 不在 PATH 上，各工具会找不到它。先把本脚本放进 PATH 里的某个目录。\n",
+                "Note: mem is not on PATH, so agents won't find it. Put this script in a directory on PATH first.\n",
+            )
+        )
+
+    print(
+        L(
+            "=== 指令块（mem:begin/end 之间，重跑只替换不重复）===",
+            "=== Rule block (between mem:begin/end; re-running replaces, never duplicates) ===",
+        )
+    )
+    planned_writes = []
+    for a in conf["agents"]:
         f = REGISTRY.get(a, {}).get("instructions")
         if not f:
-            print(L(f"  {tag} {a}: 未知指令文件位置，请手动把指令块加进它的全局指令文件",
-                    f"  {tag} {a}: instructions file unknown; add the rule block to its global instructions by hand")); continue
+            print(
+                L(
+                    "  {} {}: 未知指令文件位置，请手动把指令块加进它的全局指令文件".format(tag, a),
+                    "  {} {}: instructions file unknown; add the rule block manually".format(tag, a),
+                )
+            )
+            continue
         p = x(f)
-        old = open(p, encoding="utf-8").read() if os.path.exists(p) else None
-        if old is None:          new, what = BLOCK + "\n", L("新建", "create")
-        elif MARK.search(old):   new, what = MARK.sub(lambda _: BLOCK, old), L("替换已有指令块", "replace existing block")
-        else:                    new, what = old.rstrip("\n") + "\n\n" + BLOCK + "\n", L("追加（原有内容不动）", "append (existing content untouched)")
-        print(f"  {tag} {f}  {what}")
-        if apply:
-            os.makedirs(os.path.dirname(p), exist_ok=True)
-            open(p, "w", encoding="utf-8").write(new)
-    print(L("\n=== 命令白名单 ===", "\n=== Command allowlist ==="))
-    for a in c["agents"]:
+        old = None
+        if os.path.exists(p):
+            try:
+                with open(p, encoding="utf-8") as fh:
+                    old = fh.read()
+            except OSError as exc:
+                print(L("  [错] 无法读取 {}: {}".format(f, exc), "  [err] cannot read {}: {}".format(f, exc)), file=sys.stderr)
+                continue
+        if old is None:
+            new, what = BLOCK + "\n", L("新建", "create")
+        elif MARK.search(old):
+            new = MARK.sub(lambda _: BLOCK, old, count=1)
+            what = L("无变化", "unchanged") if new == old else L("替换已有指令块", "replace existing block")
+        else:
+            new, what = old.rstrip("\n") + "\n\n" + BLOCK + "\n", L("追加（原有内容不动）", "append (existing content untouched)")
+        print("  {} {}  {}".format(tag, f, what))
+        if apply and (old is None or new != old):
+            planned_writes.append((p, new))
+
+    print(L("\n=== 只读命令白名单（不含 snapshot/install/init 写命令）===", "\n=== Read-only command allowlist (excludes snapshot/install/init) ==="))
+    for a in conf["agents"]:
         kind = REGISTRY.get(a, {}).get("allow")
         if kind == "claude":
             p = x("~/.claude/settings.json")
-            d = json.load(open(p)) if os.path.exists(p) else {}
-            al = d.setdefault("permissions", {}).setdefault("allow", [])
-            if "Bash(mem:*)" in al: print(L("  claude 已有 Bash(mem:*)", "  claude already has Bash(mem:*)")); continue
-            print(L(f"  {tag} ~/.claude/settings.json 加 Bash(mem:*)", f"  {tag} ~/.claude/settings.json add Bash(mem:*)"))
+            data = {}
+            if os.path.exists(p):
+                try:
+                    with open(p, encoding="utf-8") as fh:
+                        data = json.load(fh)
+                except (OSError, ValueError) as exc:
+                    print(
+                        L(
+                            "  [跳过] ~/.claude/settings.json 解析失败（请先修复 JSON）: {}".format(exc),
+                            "  [skip] ~/.claude/settings.json invalid JSON (fix before applying): {}".format(exc),
+                        ),
+                        file=sys.stderr,
+                    )
+                    continue
+            al = data.setdefault("permissions", {}).setdefault("allow", [])
+            missing = [rule for rule in CLAUDE_READONLY_ALLOW if rule not in al]
+            has_legacy = "Bash(mem:*)" in al
+            if has_legacy:
+                print(
+                    L(
+                        "  [提示] claude 存在旧版宽泛白名单 Bash(mem:*)，建议手动收紧为只读子命令白名单",
+                        "  [note] claude has legacy broad allowlist Bash(mem:*); consider tightening to read-only rules",
+                    )
+                )
+            if not missing:
+                print(L("  claude 已有全部只读 mem 白名单", "  claude already has all read-only mem allowlist rules"))
+                continue
+            print(
+                L(
+                    "  {} ~/.claude/settings.json 加 {} 条只读规则（map/search/show/recent/doctor）".format(tag, len(missing)),
+                    "  {} ~/.claude/settings.json add {} read-only rules (map/search/show/recent/doctor)".format(tag, len(missing)),
+                )
+            )
             if apply:
-                al.append("Bash(mem:*)")
-                os.makedirs(os.path.dirname(p), exist_ok=True)
-                json.dump(d, open(p, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+                al.extend(missing)
+                planned_writes.append((p, json.dumps(data, ensure_ascii=False, indent=2) + "\n"))
         elif kind == "grok":
             p = x("~/.grok/config.toml")
-            s = open(p, encoding="utf-8").read() if os.path.exists(p) else ""
-            if "Bash(mem" in s: print(L("  grok 已有 mem 白名单", "  grok already allows mem")); continue
-            if re.search(r"^\[permission\]", s, re.M):
-                print(L("  grok 的 config.toml 已有 [permission] 段，请手动把 \"Bash(mem *)\" 加进 allow",
-                        "  grok's config.toml already has a [permission] section; add \"Bash(mem *)\" to allow by hand")); continue
-            print(L(f"  {tag} ~/.grok/config.toml 加 [permission] allow = [\"Bash(mem *)\"]",
-                    f"  {tag} ~/.grok/config.toml add [permission] allow = [\"Bash(mem *)\"]"))
-            if apply:
-                os.makedirs(os.path.dirname(p), exist_ok=True)
-                open(p, "a", encoding="utf-8").write('\n[permission]\nallow = ["Bash(mem *)"]\n')
-        else:
-            print(L(f"  {a:9} 审批行为取决于它自己的设置。第一次调用 mem 若弹窗，选“总是允许”",
-                    f"  {a:9} approval depends on its own settings. If it prompts on first mem call, choose \"always allow\""))
-    if not apply: print(L("\n以上均未执行。确认后加 --apply。", "\nNothing was written. Add --apply once confirmed."))
-
-# ---------- search ----------
-
-def cmd_map():
-    c = need_conf()
-    print(L(f"共享名单: {', '.join(c['agents'])}", f"Sharing agents: {', '.join(c['agents'])}"))
-    print(L("记忆库现状（本次运行实测，不是记录值）\n", "Memory stores (measured now, not cached)\n"))
-    for k, v in stores(c).items():
-        print(f"  {k:14} {human(du(v['path'])):>6}  {md_count(v['path']):>5} {L('个 md', 'md files')}   {v['path']}")
-    cx = codex_root(c)
-    if cx:
-        print()
-        for f in ["memory_summary.md", "MEMORY.md", "raw_memories.md"]:
-            p = f"{cx}/{f}"
+            s = ""
             if os.path.exists(p):
-                n = sum(1 for _ in open(p, encoding="utf-8", errors="ignore"))
-                print(f"  codex/{f:20} {n:>6} {L('行', 'lines')}  {human(os.path.getsize(p)):>6}  {L('改于', 'modified')} {mtime(p)}")
-        rs = f"{cx}/rollout_summaries"
-        if os.path.isdir(rs) and os.listdir(rs) and os.path.exists(f"{cx}/MEMORY.md"):
-            newest = max(os.listdir(rs), key=lambda f: os.path.getmtime(os.path.join(rs, f)))
-            ok = os.path.getmtime(f"{cx}/MEMORY.md") >= os.path.getmtime(os.path.join(rs, newest))
-            print("  → " + (L("codex 索引已覆盖最新会话", "codex index covers the latest session") if ok else
-                            L("codex 索引早于最新会话，可能落后，用 mem recent 补查", "codex index is older than the latest session; use mem recent to catch up")))
+                with open(p, encoding="utf-8", errors="replace") as fh:
+                    s = fh.read()
+            has_legacy_grok = "Bash(mem *)" in s
+            if has_legacy_grok:
+                print(
+                    L(
+                        "  [提示] grok 存在旧版宽泛白名单 Bash(mem *)，建议手动收紧为只读子命令",
+                        "  [note] grok has legacy broad allowlist Bash(mem *); consider tightening to read-only rules",
+                    )
+                )
+            if all(r in s for r in GROK_READONLY_ALLOW):
+                print(L("  grok 已有只读 mem 白名单", "  grok already has read-only mem allowlist"))
+                continue
+            if has_legacy_grok:
+                continue
+            perm_state = grok_toml_permission_state(s)
+            if perm_state in ("invalid", "unverified"):
+                print(
+                    L(
+                        "  [跳过] ~/.grok/config.toml 无法安全自动解析，保留原文件；请手动把只读规则加入 allow: {}".format(
+                            json.dumps(GROK_READONLY_ALLOW)
+                        ),
+                        "  [skip] ~/.grok/config.toml cannot be safely auto-parsed; left untouched. Add read-only rules to allow by hand: {}".format(
+                            json.dumps(GROK_READONLY_ALLOW)
+                        ),
+                    ),
+                    file=sys.stderr,
+                )
+                continue
+            if perm_state == "exists":
+                print(
+                    L(
+                        "  grok 的 config.toml 已有 [permission] 段，请手动把只读规则加入 allow: {}".format(
+                            json.dumps(GROK_READONLY_ALLOW)
+                        ),
+                        "  grok config.toml already has [permission]; add read-only rules to allow by hand: {}".format(
+                            json.dumps(GROK_READONLY_ALLOW)
+                        ),
+                    )
+                )
+                continue
+            block = "\n[permission]\nallow = {}\n".format(json.dumps(GROK_READONLY_ALLOW))
+            print(
+                L(
+                    "  {} ~/.grok/config.toml 加只读 [permission] 白名单".format(tag),
+                    "  {} ~/.grok/config.toml add read-only [permission] allowlist".format(tag),
+                )
+            )
+            if apply:
+                planned_writes.append((p, s + block))
+        else:
+            print(
+                L(
+                    "  {:11} 审批行为取决于它自己的设置。第一次调用只读 mem 若弹窗，选“总是允许”".format(a),
+                    "  {:11} approval depends on its own settings. Choose \"always allow\" on first read-only mem call".format(a),
+                )
+            )
 
-def expand(words, aliases):
-    out = []
-    for w in words:
-        out.append(w)
-        for k, vs in aliases.items():
-            if w.lower() == k.lower() or w in vs: out += vs
-    seen, res = set(), []
-    for w in out:
-        if w.lower() not in seen: seen.add(w.lower()); res.append(w)
-    return res
-
-def rg(pat, path, extra=""):
-    if not os.path.exists(path): return []
-    r = sh(f"rg -n -H -i --no-heading -m 3 {extra} -e {pat!r} '{path}' 2>/dev/null | head -40")
-    return [l for l in r.split("\n") if l.strip()]
-
-def title_of(p):
-    try:
-        for l in open(p, encoding="utf-8", errors="ignore"):
-            if l.startswith("#"): return l.lstrip("# ").strip()[:60]
-            if l.startswith("description:"): return l[12:].strip()[:60]
-    except OSError: pass
-    return ""
-
-def parse_only(c, s):
-    """--agent codex,grok -> set; unknown names exit with a hint."""
-    if not s: return None
-    only = {a.strip() for a in s.split(",") if a.strip()}
-    bad = only - set(c["agents"])
-    if bad:
-        print(L(f"不在共享名单里: {', '.join(sorted(bad))}。当前名单: {', '.join(c['agents'])}",
-                f"Not in the sharing list: {', '.join(sorted(bad))}. Current list: {', '.join(c['agents'])}"))
-        sys.exit(1)
-    return only
-
-def cmd_search(words, raw=False, deep=False, agent=None):
-    c = need_conf()
-    only = parse_only(c, agent)
-    if not words: print(USAGE); return
-    if not shutil.which("rg"):
-        print(L("需要 ripgrep（rg 命令）。macOS: brew install ripgrep；Ubuntu/Debian: sudo apt install ripgrep",
-                "ripgrep (rg) is required. macOS: brew install ripgrep; Ubuntu/Debian: sudo apt install ripgrep")); sys.exit(1)
-    pats = expand(words, load_aliases())
-    pat = "|".join(re.escape(w) for w in pats)
-    print(L(f"查询: {' '.join(words)}   展开为 {len(pats)} 个词: {', '.join(pats[:8])}\n",
-            f"Query: {' '.join(words)}   expanded to {len(pats)} terms: {', '.join(pats[:8])}\n"))
-    st, cx = stores(c, only), codex_root(c, only)
-    if only: print(L(f"只搜: {', '.join(sorted(only))}\n", f"Only: {', '.join(sorted(only))}\n"))
-    idx = "-g 'MEMORY.md' -g 'memory_summary.md'"
-    layers = [
-        (L("L0 索引", "L0 index"), [v["path"] for v in st.values()], idx),
-        (L("L1 条目", "L1 entries"), [v["path"] for v in st.values() if v["agent"] != "codex"],
-                    "-g '*.md' -g '!MEMORY.md' -g '!memory_summary.md'"),
-    ]
-    if cx:
-        layers.append((L("L2 会话", "L2 sessions"), [f"{cx}/rollout_summaries"], "-g '*.md'"))
-        if raw:  layers.append((L("L3 原始", "L3 raw"), [f"{cx}/raw_memories.md"], ""))
-        if deep: layers.append((L("L4 证据", "L4 evidence"), [f"{cx}/extensions"], "-g '*.md'"))
-    total = 0
-    for label, paths, extra in layers:
-        hits = []
-        for p in paths: hits += rg(pat, p, extra)
-        if not hits: print(L(f"{label}: 0 命中", f"{label}: 0 hits")); continue
-        files = {}
-        for h in hits:
-            parts = h.split(":", 2)
-            if len(parts) == 3: files.setdefault(parts[0], []).append((parts[1], parts[2]))
-        print(L(f"{label}: {len(hits)} 行命中，{len(files)} 个文件", f"{label}: {len(hits)} lines in {len(files)} files"))
-        for f, ls in list(files.items())[:6]:
-            print(f"  {os.path.relpath(f, H)}  ({human(os.path.getsize(f))})")
-            t = title_of(f)
-            if t: print(f"     {L('标题', 'title')}: {t}")
-            print(f"     :{ls[0][0]}  {ls[0][1].strip()[:110]}")
-        total += len(hits)
-        print()
-    if total == 0:
-        print(L("全层 0 命中。换一个近义词或英文词再搜一次；第二轮仍为 0，就是记忆里没有，如实说明。",
-                "0 hits in every layer. Try a synonym or another language; if round two is still 0, it is not in memory. Say so."))
+    if apply:
+        for path, content in planned_writes:
+            atomic_write_text(path, content)
     else:
-        print(L(f"共 {total} 行命中。下一步: mem show <路径> --section '<标题>'",
-                f"{total} lines total. Next: mem show <path> --section '<heading>'"))
-        if cx and not raw:  print(L("  需要当时原话:  加 --raw", "  need the original wording: add --raw"))
-        if cx and not deep: print(L("  需要活动流证据: 加 --deep", "  need activity-log evidence: add --deep"))
+        print(L("\n以上均未执行。确认后加 --apply。", "\nNothing was written. Add --apply once confirmed."))
 
-def cmd_show(path, section=None):
-    c = need_conf()
-    cands = [path, os.path.join(H, path)] + [os.path.join(v["path"], path) for v in stores(c).values()]
-    p = next((q for q in cands if os.path.isfile(q)), None)
-    if not p:
-        print(L(f"找不到: {path}\n提示: 索引里的指针可能是相对于某个记忆库根目录的路径",
-                f"Not found: {path}\nHint: index pointers may be relative to a store's root")); return
-    size = os.path.getsize(p)
-    if size > 40000 and not section:
-        print(L(f"{p}  {human(size)} 过大，只给大纲。用 --section '标题' 读某一节。\n",
-                f"{p}  {human(size)} is large; outline only. Use --section '<heading>' to read one section.\n"))
-        for i, l in enumerate(open(p, encoding="utf-8", errors="ignore"), 1):
-            if l.startswith("#"): print(f"  {i:>6}  {l.rstrip()[:100]}")
+
+def compute_map(conf, only=None, raw=False, deep=False):
+    st_list, warnings = resolve_stores(conf, only=only)
+    files, _, scan_warnings = discover_files(st_list, raw=raw, deep=deep)
+    warnings.extend(scan_warnings)
+
+    by_store = {}
+    for st in st_list:
+        by_store[st["key"]] = {
+            "key": st["key"],
+            "agent": st["agent"],
+            "path": st["path"],
+            "source": st["source"],
+            "archived": st["archived"],
+            "weight": st["weight"],
+            "md_count": 0,
+            "bytes": 0,
+        }
+    for f in files:
+        entry = by_store[f["store"]]
+        entry["md_count"] += 1
+        entry["bytes"] += f["size"]
+
+    codex_details = []
+    codex_names = ["memory_summary.md", "MEMORY.md"] + (["raw_memories.md"] if raw else [])
+    for st in st_list:
+        if st["agent"] != "codex":
+            continue
+        root = st["real"]
+        info = {"store": st["key"], "path": st["path"], "files": [], "index_fresh": None}
+        for fn in codex_names:
+            fp = os.path.join(root, fn)
+            if os.path.isfile(fp) and not os.path.islink(fp):
+                lines = safe_read_lines(fp, root)
+                lc = len(lines) if lines is not None else 0
+                fstat = os.stat(fp)
+                info["files"].append(
+                    {
+                        "name": fn,
+                        "lines": lc,
+                        "bytes": fstat.st_size,
+                        "mtime": fstat.st_mtime,
+                        "mtime_str": fmt_mtime(fstat.st_mtime),
+                    }
+                )
+        rs = os.path.join(root, "rollout_summaries")
+        mem_idx = os.path.join(root, "MEMORY.md")
+        if os.path.isdir(rs) and not os.path.islink(rs) and os.path.isfile(mem_idx) and not os.path.islink(mem_idx):
+            rs_files = [
+                os.path.join(rs, f)
+                for f in os.listdir(rs)
+                if f.lower().endswith(".md") and os.path.isfile(os.path.join(rs, f)) and not os.path.islink(os.path.join(rs, f))
+            ]
+            if rs_files:
+                newest = max(rs_files, key=lambda p: os.path.getmtime(p))
+                info["index_fresh"] = os.path.getmtime(mem_idx) >= os.path.getmtime(newest)
+        codex_details.append(info)
+
+    return {
+        "version": VERSION,
+        "discovery": conf.get("discovery", "explicit"),
+        "agents": list(conf.get("agents", [])),
+        "raw": raw,
+        "deep": deep,
+        "stores": list(by_store.values()),
+        "codex": codex_details,
+        "warnings": warnings,
+    }
+
+
+def cmd_map(args):
+    conf = need_conf(as_json=args.json)
+    only = parse_only(conf, args.agent, as_json=args.json)
+    data = compute_map(conf, only=only, raw=args.raw, deep=args.deep)
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
         return
-    lines = open(p, encoding="utf-8", errors="ignore").read().split("\n")
+
+    print(L("共享名单: {}（发现模式: {}）".format(", ".join(data["agents"]), data["discovery"]),
+            "Sharing agents: {} (discovery: {})".format(", ".join(data["agents"]), data["discovery"])))
+    print(L("记忆库现状（本次运行实测，不是记录值）\n", "Memory stores (measured now, not cached)\n"))
+    for st in data["stores"]:
+        flags = []
+        if st["source"] == "auto":
+            flags.append(L("动态发现", "auto"))
+        if st["archived"]:
+            flags.append(L("归档", "archived"))
+        flag_str = " [{}]".format(",".join(flags)) if flags else ""
+        print(
+            "  {:16} {:>6}  {:>5} {}   {}{}".format(
+                st["key"],
+                human(st["bytes"]),
+                st["md_count"],
+                L("个 md", "md files"),
+                st["path"],
+                flag_str,
+            )
+        )
+    for cx in data["codex"]:
+        if not cx["files"]:
+            continue
+        print()
+        for f in cx["files"]:
+            print(
+                "  {}/{:<20} {:>6} {}  {:>6}  {} {}".format(
+                    cx["store"],
+                    f["name"],
+                    f["lines"],
+                    L("行", "lines"),
+                    human(f["bytes"]),
+                    L("改于", "modified"),
+                    f["mtime_str"],
+                )
+            )
+        if cx["index_fresh"] is True:
+            print("  → " + L("{} 索引已覆盖最新会话".format(cx["store"]), "{} index covers the latest session".format(cx["store"])))
+        elif cx["index_fresh"] is False:
+            print(
+                "  → "
+                + L(
+                    "{} 索引早于最新会话，可能落后，用 mem recent 补查".format(cx["store"]),
+                    "{} index is older than the latest session; use mem recent to catch up".format(cx["store"]),
+                )
+            )
+    if data["warnings"]:
+        print()
+        for w in data["warnings"]:
+            print("  ! " + w)
+
+
+def compute_search(conf, words, raw=False, deep=False, agent=None, limit=8, since_days=None, strict_and=False, backend="auto", as_json=False):
+    only = parse_only(conf, agent, as_json=as_json)
+    aliases, alias_warnings = load_aliases()
+    groups = build_term_groups(words, aliases)
+    st_list, store_warnings = resolve_stores(conf, only=only)
+    auth_files, by_real, scan_warnings = discover_files(st_list, raw=raw, deep=deep)
+    warnings = alias_warnings + store_warnings + scan_warnings
+
+    files_by_store = {}
+    for rec in auth_files:
+        files_by_store.setdefault(rec["store"], []).append(rec)
+
+    use_rg = (backend == "rg") or (backend == "auto" and bool(shutil.which("rg")))
+    if backend == "rg" and not shutil.which("rg"):
+        warnings.append(L("未找到 ripgrep（rg），已回退到纯 Python 扫描", "ripgrep (rg) not found; falling back to pure Python scan"))
+        use_rg = False
+
+    hits_by_file = {}
+    actual_backends = set()
+    for st in st_list:
+        sfiles = files_by_store.get(st["key"], [])
+        if not sfiles:
+            continue
+        if use_rg:
+            shits, swarns, ok = scan_store_rg(st, sfiles, by_real, groups, raw=raw, deep=deep)
+            warnings.extend(swarns)
+            if ok:
+                hits_by_file.update(shits)
+                actual_backends.add("rg")
+                continue
+        shits, swarns = scan_store_python(sfiles, groups)
+        warnings.extend(swarns)
+        hits_by_file.update(shits)
+        actual_backends.add("python")
+
+    now_ts = time.time()
+    all_results = score_and_build_hits(
+        hits_by_file,
+        groups,
+        now_ts=now_ts,
+        since_days=since_days,
+        strict_and=strict_and,
+    )
+
+    has_codex = any(st["agent"] == "codex" for st in st_list)
+    active_layers = ["L0", "L1"]
+    if has_codex:
+        active_layers.append("L2")
+        if raw:
+            active_layers.append("L3")
+        if deep:
+            active_layers.append("L4")
+
+    layer_labels = {
+        "L0": L("L0 索引", "L0 index"),
+        "L1": L("L1 条目", "L1 entries"),
+        "L2": L("L2 会话", "L2 sessions"),
+        "L3": L("L3 原始", "L3 raw"),
+        "L4": L("L4 证据", "L4 evidence"),
+    }
+
+    layers_out = []
+    for lk in active_layers:
+        items = [r for r in all_results if r["layer"] == lk]
+        full_cnt = sum(1 for r in items if r["full_coverage"])
+        layers_out.append(
+            {
+                "layer": lk,
+                "label": layer_labels[lk],
+                "total": len(items),
+                "full_coverage_count": full_cnt,
+                "shown": len(items[:limit]),
+                "hits": items[:limit],
+            }
+        )
+
+    return {
+        "version": VERSION,
+        "query": words,
+        "term_groups": [{"query": g["query"], "variants": g["variants"]} for g in groups],
+        "only_agents": sorted(only) if only else None,
+        "backend": ",".join(sorted(actual_backends)) if actual_backends else ("rg" if use_rg else "python"),
+        "strict_and": strict_and,
+        "since_days": since_days,
+        "raw": raw,
+        "deep": deep,
+        "has_codex": has_codex,
+        "total_hits": len(all_results),
+        "layers": layers_out,
+        "warnings": warnings,
+    }
+
+
+def cmd_search(args):
+    conf = need_conf(as_json=args.json)
+    data = compute_search(
+        conf,
+        words=args.words,
+        raw=args.raw,
+        deep=args.deep,
+        agent=args.agent,
+        limit=args.limit,
+        since_days=args.since,
+        strict_and=args.strict_and,
+        backend=args.backend,
+        as_json=args.json,
+    )
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return
+
+    grp_desc = " + ".join(
+        "({})".format("|".join(g["variants"][:6])) if len(g["variants"]) > 1 else g["query"]
+        for g in data["term_groups"]
+    )
+    print(L("查询: {}   词组: {}\n".format(" ".join(data["query"]), grp_desc),
+            "Query: {}   groups: {}\n".format(" ".join(data["query"]), grp_desc)))
+    if data["only_agents"]:
+        print(L("只搜: {}\n".format(", ".join(data["only_agents"])), "Only: {}\n".format(", ".join(data["only_agents"]))))
+
+    multi_group = len(data["term_groups"]) > 1
+    for layer in data["layers"]:
+        if layer["total"] == 0:
+            print(L("{}: 0 命中".format(layer["label"]), "{}: 0 hits".format(layer["label"])))
+            continue
+        extra_info = ""
+        if multi_group:
+            extra_info = L(
+                "，完全覆盖 {} 条".format(layer["full_coverage_count"]),
+                ", {} full-match".format(layer["full_coverage_count"]),
+            )
+        print(
+            L(
+                "{}: 共 {} 条命中（显示前 {}{}）".format(layer["label"], layer["total"], layer["shown"], extra_info),
+                "{}: {} hits (showing {}{})".format(layer["label"], layer["total"], layer["shown"], extra_info),
+            )
+        )
+        for hit in layer["hits"]:
+            badges = [hit["date"], hit["store"]]
+            if multi_group:
+                badges.append("{}/{}".format(hit["covered_groups"], hit["total_groups"]))
+            if hit["archived"]:
+                badges.append(L("归档", "archived"))
+            elif hit["suspected_archive"]:
+                badges.append(L("疑似快照", "snapshot?"))
+            print("  {}  ({})  [{}]".format(hit["path"], human(hit["size"]), " | ".join(badges)))
+            if hit["section"]:
+                print(
+                    "     {}: {} (L{}-L{})".format(
+                        L("章节", "section"),
+                        hit["section"][:90],
+                        hit["section_start"],
+                        hit["section_end"],
+                    )
+                )
+            elif hit["title"]:
+                print("     {}: {}".format(L("标题", "title"), hit["title"][:90]))
+            for sn in hit["snippets"][:2]:
+                print("     :{}  {}".format(sn["line"], sn["text"][:120]))
+        print()
+
+    if data["warnings"]:
+        for w in data["warnings"]:
+            print("  ! " + w)
+        print()
+
+    if data["total_hits"] == 0:
+        if data["warnings"]:
+            print(
+                L(
+                    "本次搜索 0 命中（注意上方有部分目录或文件扫描告警，请先排查权限或路径）。",
+                    "0 hits (note scan warnings above; check permissions or missing stores).",
+                )
+            )
+        else:
+            print(
+                L(
+                    "当前授权范围内 0 命中。可换近义词、中英文或调整筛选条件再试；若仍无命中，说明当前授权范围和检索条件下未找到。",
+                    "0 hits in authorized scope. Try synonyms/other language or relax filters; if still 0, nothing matched within authorized scope.",
+                )
+            )
+    else:
+        print(
+            L(
+                "共 {} 条命中。下一步: mem show <路径> --section '<标题>' 或 --lines 起始:结束".format(data["total_hits"]),
+                "{} hits total. Next: mem show <path> --section '<heading>' or --lines START:END".format(data["total_hits"]),
+            )
+        )
+        if data["has_codex"] and not data["raw"]:
+            print(L("  需要 Codex 原始记忆: 加 --raw", "  need Codex raw memories: add --raw"))
+        if data["has_codex"] and not data["deep"]:
+            print(L("  需要 Codex 活动证据: 加 --deep", "  need Codex activity logs: add --deep"))
+
+
+def resolve_authorized_show_target(conf, path_arg, raw=False, deep=False):
+    """Resolve path_arg strictly inside authorized stores and allowed layers.
+
+    Returns (record_or_None, error_code_or_None, message_or_None).
+    error_code: 'not_found' | 'forbidden' | 'layer_restricted'
+    """
+    st_list, _ = resolve_stores(conf)
+    _, by_real_all, _ = discover_files(st_list, include_all_layers=True)
+    allowed = allowed_layers(raw=raw, deep=deep)
+
+    # Build candidate paths: exact/relative-to-home/relative-to-each-store (NEVER accept files outside authorized roots)
+    raw_cands = []
+    if os.path.isabs(path_arg):
+        raw_cands.append(path_arg)
+    else:
+        raw_cands.append(os.path.join(H, path_arg))
+        for st in st_list:
+            raw_cands.append(os.path.join(st["real"], path_arg))
+        raw_cands.append(os.path.abspath(path_arg))
+
+    seen = set()
+    matched_rec = None
+    exists_outside = False
+    for c in raw_cands:
+        real = os.path.realpath(c)
+        if real in seen:
+            continue
+        seen.add(real)
+        if real in by_real_all:
+            matched_rec = by_real_all[real]
+            break
+        if os.path.exists(real):
+            exists_outside = True
+
+    if matched_rec is None:
+        if exists_outside:
+            return (
+                None,
+                "forbidden",
+                L(
+                    "拒绝访问：{} 不在已授权的记忆目录范围内。".format(path_arg),
+                    "Access denied: {} is outside authorized memory stores.".format(path_arg),
+                ),
+            )
+        return (
+            None,
+            "not_found",
+            L(
+                "在已授权的记忆库中找不到: {}\n提示: 可传入 mem search 返回的路径，或相对于某记忆库根目录的路径".format(path_arg),
+                "Not found in authorized memory stores: {}\nHint: pass a path returned by mem search, or relative to a store root".format(path_arg),
+            ),
+        )
+
+    if matched_rec["layer"] not in allowed:
+        need_flag = "--raw" if matched_rec["layer"] == "L3" else "--deep"
+        return (
+            None,
+            "layer_restricted",
+            L(
+                "该文件属于 {} 层（{}），默认读取未开启；请加 {} 参数后重试。".format(
+                    matched_rec["layer"], matched_rec["display"], need_flag
+                ),
+                "File is in layer {} ({}); pass {} to read it.".format(
+                    matched_rec["layer"], matched_rec["display"], need_flag
+                ),
+            ),
+        )
+
+    return matched_rec, None, None
+
+
+def parse_line_range(spec):
+    m = re.match(r"^(\d+)(?::(\d*))?$", spec.strip())
+    if not m:
+        return None
+    start = int(m.group(1))
+    end = int(m.group(2)) if m.group(2) else start + DEFAULT_SHOW_MAX_LINES - 1
+    if start < 1 or end < start:
+        return None
+    return start, end
+
+
+def clamp_lines_output(lines_slice, abs_start_line, max_lines, max_chars):
+    """Apply both line and char caps, returning (kept_lines, shown_end_abs, truncated_reason)."""
+    kept = []
+    chars = 0
+    reason = None
+    for idx, line in enumerate(lines_slice):
+        if idx >= max_lines:
+            reason = "max_lines"
+            break
+        line_len = len(line) + 1
+        if kept and (chars + line_len > max_chars):
+            reason = "max_chars"
+            break
+        if not kept and line_len > max_chars:
+            kept.append(line[:max_chars])
+            reason = "max_chars"
+            break
+        kept.append(line)
+        chars += line_len
+    shown_end = abs_start_line + len(kept) - 1 if kept else abs_start_line - 1
+    return kept, shown_end, reason
+
+
+def compute_show(conf, path_arg, section=None, lines_spec=None, max_lines=DEFAULT_SHOW_MAX_LINES, max_chars=DEFAULT_SHOW_MAX_CHARS, outline_depth=DEFAULT_OUTLINE_DEPTH, raw=False, deep=False):
+    if section and lines_spec:
+        return {
+            "ok": False,
+            "error": "invalid_args",
+            "message": L("--section 与 --lines 不能同时使用，请二选一。", "--section and --lines are mutually exclusive."),
+        }
+
+    rec, err_code, err_msg = resolve_authorized_show_target(conf, path_arg, raw=raw, deep=deep)
+    if err_code:
+        return {"ok": False, "error": err_code, "message": err_msg}
+
+    lines = safe_read_lines(rec["real"], rec["store_real"])
+    if lines is None:
+        return {
+            "ok": False,
+            "error": "read_failed",
+            "message": L("无法安全读取文件: {}".format(rec["display"]), "Failed to safely read file: {}".format(rec["display"])),
+        }
+
+    md = parse_markdown(lines)
+    total_lines = md["total_lines"]
+
+    # Mode 1: explicit --lines START:END
+    if lines_spec:
+        rng = parse_line_range(lines_spec)
+        if not rng:
+            return {
+                "ok": False,
+                "error": "invalid_args",
+                "message": L("无效行范围: {}（格式应为 起始:结束，如 1:200）".format(lines_spec), "Invalid line range: {} (expected START:END, e.g. 1:200)".format(lines_spec)),
+            }
+        req_start, req_end = rng
+        req_end = min(req_end, total_lines)
+        if req_start > total_lines:
+            return {
+                "ok": False,
+                "error": "out_of_range",
+                "message": L("起始行 {} 超过文件总行数 {}。".format(req_start, total_lines), "Start line {} exceeds total lines {}.".format(req_start, total_lines)),
+            }
+        raw_slice = lines[req_start - 1 : req_end]
+        kept, shown_end, reason = clamp_lines_output(raw_slice, req_start, max_lines, max_chars)
+        truncated = shown_end < req_end or reason is not None
+        return {
+            "ok": True,
+            "mode": "lines",
+            "path": rec["display"],
+            "store": rec["store"],
+            "agent": rec["agent"],
+            "layer": rec["layer"],
+            "size": rec["size"],
+            "date": fmt_date(rec["mtime"]),
+            "total_lines": total_lines,
+            "start_line": req_start,
+            "end_line": shown_end,
+            "truncated": truncated,
+            "next_start": shown_end + 1 if shown_end < total_lines else None,
+            "content": "\n".join(kept),
+        }
+
+    # Mode 2: explicit --section 'Heading'
     if section:
-        out, on = [], False
-        for l in lines:
-            if l.startswith("#"):
-                if on: break
-                if section.lower() in l.lower(): on = True
-            if on: out.append(l)
-        lines = out or [L(f"（未找到含 '{section}' 的小节）", f"(no section containing '{section}')")]
-    print("\n".join(lines[:200]))
+        qcf = section.casefold()
+        exact_matches = [h for h in md["headings"] if h["title"].casefold() == qcf]
+        sub_matches = [h for h in md["headings"] if qcf in h["title"].casefold() or qcf in h["raw"].casefold()]
+        matches = exact_matches if exact_matches else sub_matches
+        if not matches:
+            return {
+                "ok": True,
+                "mode": "section_not_found",
+                "path": rec["display"],
+                "store": rec["store"],
+                "agent": rec["agent"],
+                "layer": rec["layer"],
+                "size": rec["size"],
+                "date": fmt_date(rec["mtime"]),
+                "total_lines": total_lines,
+                "section_query": section,
+                "content": "",
+                "other_matches": [],
+            }
+        chosen = matches[0]
+        sec_start = chosen["line"]
+        sec_end = chosen["subtree_end"]
+        raw_slice = lines[sec_start - 1 : sec_end]
+        kept, shown_end, reason = clamp_lines_output(raw_slice, sec_start, max_lines, max_chars)
+        truncated = shown_end < sec_end or reason is not None
+        others = [
+            {"line": h["line"], "end_line": h["subtree_end"], "level": h["level"], "title": h["title"]}
+            for h in matches[1:11]
+        ]
+        return {
+            "ok": True,
+            "mode": "section",
+            "path": rec["display"],
+            "store": rec["store"],
+            "agent": rec["agent"],
+            "layer": rec["layer"],
+            "size": rec["size"],
+            "date": fmt_date(rec["mtime"]),
+            "total_lines": total_lines,
+            "heading": chosen["title"],
+            "heading_level": chosen["level"],
+            "start_line": sec_start,
+            "end_line": shown_end,
+            "section_end_line": sec_end,
+            "truncated": truncated,
+            "next_start": shown_end + 1 if shown_end < sec_end else None,
+            "other_matches_total": max(0, len(matches) - 1),
+            "other_matches": others,
+            "content": "\n".join(kept),
+        }
 
-def cmd_recent(days=7, word=None, agent=None):
-    c = need_conf()
-    only = parse_only(c, agent)
-    print(L(f"最近 {days} 天改动过的记忆文件\n", f"Memory files changed in the last {days} days\n"))
-    for k, v in stores(c, only).items():
-        q = f" -exec grep -l {word!r} {{}} +" if word else ""
-        r = sh(f"find '{v['path']}' -name '*.md' -not -path '*/.git/*' -mtime -{days}{q} 2>/dev/null | head -12")
-        fs = [l for l in r.split("\n") if l.strip()]
-        if fs:
-            print(f"{k} ({len(fs)}):")
-            for f in fs[:8]: print(f"  {mtime(f)}  {os.path.relpath(f, H)[:78]}")
-            print()
+    # Mode 3: Large file without --section/--lines -> bounded outline
+    if rec["size"] > LARGE_FILE_BYTES:
+        filtered = [h for h in md["headings"] if h["level"] <= outline_depth]
+        if not filtered:
+            filtered = md["headings"]
+        shown = filtered[:DEFAULT_OUTLINE_LIMIT]
+        return {
+            "ok": True,
+            "mode": "outline",
+            "path": rec["display"],
+            "store": rec["store"],
+            "agent": rec["agent"],
+            "layer": rec["layer"],
+            "size": rec["size"],
+            "date": fmt_date(rec["mtime"]),
+            "total_lines": total_lines,
+            "outline_depth": outline_depth,
+            "total_headings": len(md["headings"]),
+            "filtered_headings": len(filtered),
+            "shown_headings": len(shown),
+            "outline": [
+                {
+                    "line": h["line"],
+                    "end_line": h["subtree_end"],
+                    "level": h["level"],
+                    "raw": h["raw"][:110],
+                }
+                for h in shown
+            ],
+        }
 
-def cmd_snapshot():
-    c = need_conf()
+    # Mode 4: Normal file -> read from line 1 with line & char bounds
+    kept, shown_end, reason = clamp_lines_output(lines, 1, max_lines, max_chars)
+    truncated = shown_end < total_lines or reason is not None
+    return {
+        "ok": True,
+        "mode": "full",
+        "path": rec["display"],
+        "store": rec["store"],
+        "agent": rec["agent"],
+        "layer": rec["layer"],
+        "size": rec["size"],
+        "date": fmt_date(rec["mtime"]),
+        "total_lines": total_lines,
+        "start_line": 1,
+        "end_line": shown_end,
+        "truncated": truncated,
+        "next_start": shown_end + 1 if shown_end < total_lines else None,
+        "content": "\n".join(kept),
+    }
+
+
+def cmd_show(args):
+    conf = need_conf(as_json=args.json)
+    data = compute_show(
+        conf,
+        path_arg=args.path,
+        section=args.section,
+        lines_spec=args.lines,
+        max_lines=args.max_lines,
+        max_chars=args.max_chars,
+        outline_depth=args.outline_depth,
+        raw=args.raw,
+        deep=args.deep,
+    )
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        if not data.get("ok"):
+            sys.exit(3 if data.get("error") in ("forbidden", "layer_restricted") else 1)
+        return
+
+    if not data.get("ok"):
+        print(data["message"], file=sys.stderr)
+        sys.exit(3 if data.get("error") in ("forbidden", "layer_restricted") else 1)
+
+    mode = data["mode"]
+    if mode == "outline":
+        print(
+            L(
+                "{}  {}（共 {} 行，改于 {}）较大，默认显示 1-{} 级大纲（共 {} 个标题，显示前 {} 个）。\n"
+                "按节读: mem show {} --section '标题'   按行读: mem show {} --lines 1:200\n".format(
+                    data["path"],
+                    human(data["size"]),
+                    data["total_lines"],
+                    data["date"],
+                    data["outline_depth"],
+                    data["total_headings"],
+                    data["shown_headings"],
+                    data["path"],
+                    data["path"],
+                ),
+                "{}  {} ({} lines, modified {}) is large; showing level 1-{} outline ({} headings total, showing {}).\n"
+                "By section: mem show {} --section 'Heading'   By lines: mem show {} --lines 1:200\n".format(
+                    data["path"],
+                    human(data["size"]),
+                    data["total_lines"],
+                    data["date"],
+                    data["outline_depth"],
+                    data["total_headings"],
+                    data["shown_headings"],
+                    data["path"],
+                    data["path"],
+                ),
+            )
+        )
+        for item in data["outline"]:
+            print("  {:>6}  {}".format(item["line"], item["raw"]))
+        if data["filtered_headings"] > data["shown_headings"]:
+            print(
+                L(
+                    "\n（大纲已截断，还有 {} 个同级标题未显示；建议先用 mem search 定位精确行号，再用 --lines 读取）".format(
+                        data["filtered_headings"] - data["shown_headings"]
+                    ),
+                    "\n(outline truncated; {} more headings omitted; use mem search to locate exact line numbers, then --lines)".format(
+                        data["filtered_headings"] - data["shown_headings"]
+                    ),
+                )
+            )
+        return
+
+    if mode == "section_not_found":
+        print(L("（未找到含 '{}' 的小节）".format(data["section_query"]), "(no section containing '{}')".format(data["section_query"])))
+        return
+
+    print(data["content"])
+    if data.get("truncated") and data.get("next_start"):
+        ns = data["next_start"]
+        end_bound = data.get("section_end_line") or data["total_lines"]
+        ne = min(end_bound, ns + args.max_lines - 1)
+        print(
+            L(
+                "\n--- 已显示原文件第 {}-{} 行（目标共到第 {} 行，全文 {} 行）。续读: mem show {} --lines {}:{} ---".format(
+                    data["start_line"], data["end_line"], end_bound, data["total_lines"], data["path"], ns, ne
+                ),
+                "\n--- Shown original lines {}-{} (target ends at {}, file total {}). Continue: mem show {} --lines {}:{} ---".format(
+                    data["start_line"], data["end_line"], end_bound, data["total_lines"], data["path"], ns, ne
+                ),
+            )
+        )
+    if data.get("other_matches_total"):
+        print(
+            L(
+                "\n[提示] 另有 {} 个同名/相似标题（可用 --lines 跳转）：".format(data["other_matches_total"]),
+                "\n[note] {} other matching headings (jump with --lines):".format(data["other_matches_total"]),
+            )
+        )
+        for om in data["other_matches"][:6]:
+            print("  L{}-L{}  {} {}".format(om["line"], om["end_line"], "#" * om["level"], om["title"]))
+
+
+def compute_recent(conf, days=7, words=None, agent=None, limit=12, raw=False, deep=False, as_json=False):
+    only = parse_only(conf, agent, as_json=as_json)
+    aliases, alias_warnings = load_aliases()
+    groups = build_term_groups(words or [], aliases)
+    st_list, store_warnings = resolve_stores(conf, only=only)
+    auth_files, _, scan_warnings = discover_files(st_list, raw=raw, deep=deep)
+    warnings = alias_warnings + store_warnings + scan_warnings
+
+    cutoff = time.time() - days * 86400
+    recent_files = [f for f in auth_files if f["mtime"] >= cutoff]
+    recent_files.sort(key=lambda f: f["mtime"], reverse=True)
+
+    items = []
+    for rec in recent_files:
+        if groups:
+            lines = safe_read_lines(rec["real"], rec["store_real"])
+            if lines is None:
+                continue
+            text_cf = "\n".join(lines).casefold()
+            if not all(any(vcf in text_cf for vcf in g["variants_cf"]) for g in groups):
+                continue
+        items.append(
+            {
+                "path": rec["display"],
+                "store": rec["store"],
+                "agent": rec["agent"],
+                "layer": rec["layer"],
+                "size": rec["size"],
+                "mtime": rec["mtime"],
+                "date": fmt_date(rec["mtime"]),
+                "mtime_str": fmt_mtime(rec["mtime"]),
+            }
+        )
+
+    return {
+        "version": VERSION,
+        "days": days,
+        "query": words or [],
+        "only_agents": sorted(only) if only else None,
+        "total": len(items),
+        "shown": len(items[:limit]),
+        "items": items[:limit],
+        "warnings": warnings,
+    }
+
+
+def cmd_recent(args):
+    conf = need_conf(as_json=args.json)
+    data = compute_recent(
+        conf,
+        days=args.days,
+        words=args.words,
+        agent=args.agent,
+        limit=args.limit,
+        raw=args.raw,
+        deep=args.deep,
+        as_json=args.json,
+    )
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return
+
+    print(
+        L(
+            "最近 {} 天改动过的记忆文件（按修改时间倒序，共 {} 个，显示前 {} 个）\n".format(
+                data["days"], data["total"], data["shown"]
+            ),
+            "Memory files changed in the last {} days (newest first; {} total, showing {})\n".format(
+                data["days"], data["total"], data["shown"]
+            ),
+        )
+    )
+    if not data["items"]:
+        print(L("（无匹配文件）", "(no matching files)"))
+    else:
+        for item in data["items"]:
+            print(
+                "  {}  {:14} {:>6}  {}".format(
+                    item["mtime_str"], item["store"], human(item["size"]), item["path"]
+                )
+            )
+    if data["warnings"]:
+        print()
+        for w in data["warnings"]:
+            print("  ! " + w)
+
+
+def compute_doctor(conf, raw=False, deep=False):
+    """Strictly read-only diagnostic check. Never creates or modifies any file."""
+    checks = []
+    warnings = []
+    suggestions = []
+
+    py_ver = "{}.{}.{}".format(sys.version_info[0], sys.version_info[1], sys.version_info[2])
+    rg_path = shutil.which("rg")
+    checks.append({"name": "python", "ok": sys.version_info >= (3, 8), "detail": py_ver})
+    checks.append(
+        {
+            "name": "ripgrep",
+            "ok": bool(rg_path),
+            "detail": rg_path or L("未安装（将自动使用纯 Python 扫描）", "not installed (pure Python fallback active)"),
+        }
+    )
+
+    aliases, alias_warns = load_aliases()
+    warnings.extend(alias_warns)
+    checks.append({"name": "aliases", "ok": not alias_warns, "detail": "{} entries".format(len(aliases))})
+
+    st_list, store_warns = resolve_stores(conf)
+    warnings.extend(store_warns)
+
+    # Detect unregistered new directories for configured agents in explicit mode
+    active_reals = set(s["real"] for s in st_list)
+    disabled_reals = set()
+    for meta in (conf.get("stores") or {}).values():
+        if isinstance(meta, dict) and meta.get("disabled") and meta.get("path"):
+            disabled_reals.add(os.path.realpath(resolve_config_path(meta["path"])))
+
+    unregistered = []
+    for agent in conf.get("agents", []):
+        reg = REGISTRY.get(agent)
+        if not reg:
+            continue
+        for pat in reg.get("memory", []):
+            for found in sorted(glob.glob(x(pat))):
+                if not is_safe_autodiscovered_dir(pat, found):
+                    continue
+                if not os.path.isdir(found):
+                    continue
+                real = os.path.realpath(found)
+                if real in active_reals or real in disabled_reals:
+                    continue
+                cand_files, _, _ = discover_files(
+                    [{"key": agent, "agent": agent, "path": found, "real": real, "archived": False, "weight": 1.0}],
+                    raw=raw,
+                    deep=deep,
+                )
+                if cand_files:
+                    unregistered.append({"agent": agent, "path": found, "md_count": len(cand_files)})
+
+    if unregistered:
+        suggestions.append(
+            L(
+                "发现 {} 个尚未纳入配置的新记忆目录（旧配置默认 explicit 不自动扩权）；如需纳入，可重跑 mem init 或在 config.json 启用 discovery: \"auto\"".format(
+                    len(unregistered)
+                ),
+                "Found {} new unregistered memory store(s) (legacy configs stay explicit); re-run mem init or enable discovery: \"auto\" if desired".format(
+                    len(unregistered)
+                ),
+            )
+        )
+
+    files, _, scan_warns = discover_files(st_list, raw=raw, deep=deep)
+    warnings.extend(scan_warns)
+
+    oversized = []
+    suspected_archives = []
+    for f in files:
+        if f["size"] >= OVERSIZED_FILE_BYTES:
+            lines = safe_read_lines(f["real"], f["store_real"])
+            hcnt = len(parse_markdown(lines)["headings"]) if lines is not None else 0
+            oversized.append(
+                {
+                    "path": f["display"],
+                    "store": f["store"],
+                    "size": f["size"],
+                    "headings": hcnt,
+                }
+            )
+        if f["layer"] == "L0" and not f["archived"]:
+            lines = safe_read_lines(f["real"], f["store_real"])
+            if lines and parse_markdown(lines)["suspected_archive"]:
+                suspected_archives.append({"store": f["store"], "path": f["display"]})
+
+    if suspected_archives:
+        suggestions.append(
+            L(
+                "检测到疑似冻结/历史快照库，可在 config.json 中为对应 store 加上 \"archived\": true 降权排序",
+                "Suspected frozen/snapshot store(s) detected; set \"archived\": true in config.json to down-rank them",
+            )
+        )
+
+    # Check Codex freshness (respecting raw/deep layer boundary)
+    map_data = compute_map(conf, raw=raw, deep=deep)
+    stale_codex = [cx["store"] for cx in map_data["codex"] if cx["index_fresh"] is False]
+    if stale_codex:
+        warnings.append(
+            L(
+                "Codex 索引落后于最新会话: {}".format(", ".join(stale_codex)),
+                "Codex index lags behind latest session: {}".format(", ".join(stale_codex)),
+            )
+        )
+
+    # Check instruction blocks and broad allowlists (strictly read-only)
+    instructions_status = []
+    for agent in conf.get("agents", []):
+        reg = REGISTRY.get(agent, {})
+        inst = reg.get("instructions")
+        if inst:
+            p = x(inst)
+            if not os.path.exists(p):
+                status = "missing"
+            else:
+                try:
+                    with open(p, encoding="utf-8", errors="replace") as fh:
+                        txt = fh.read()
+                    matches = MARK.findall(txt)
+                    if not matches:
+                        status = "no_block"
+                    elif len(matches) > 1:
+                        status = "duplicate_blocks"
+                    elif matches[0] == BLOCK:
+                        status = "current"
+                    else:
+                        status = "outdated"
+                except OSError:
+                    status = "unreadable"
+            instructions_status.append({"agent": agent, "path": inst, "status": status})
+
+        if reg.get("allow") == "claude":
+            sp = x("~/.claude/settings.json")
+            if os.path.exists(sp):
+                try:
+                    with open(sp, encoding="utf-8") as fh:
+                        sd = json.load(fh)
+                    al = sd.get("permissions", {}).get("allow", [])
+                    if "Bash(mem:*)" in al:
+                        warnings.append(
+                            L(
+                                "Claude 白名单包含宽泛规则 Bash(mem:*)（涵盖写操作 snapshot/install），建议收紧为只读子命令",
+                                "Claude allowlist has broad Bash(mem:*) (includes snapshot/install); consider tightening to read-only subcommands",
+                            )
+                        )
+                except (OSError, ValueError):
+                    warnings.append(L("~/.claude/settings.json 无法解析", "Cannot parse ~/.claude/settings.json"))
+        elif reg.get("allow") == "grok":
+            gp = x("~/.grok/config.toml")
+            if os.path.exists(gp):
+                try:
+                    with open(gp, encoding="utf-8", errors="replace") as fh:
+                        gt = fh.read()
+                    if "Bash(mem *)" in gt:
+                        warnings.append(
+                            L(
+                                "Grok 白名单包含宽泛规则 Bash(mem *)（涵盖写操作 snapshot/install），建议收紧为只读子命令",
+                                "Grok allowlist has broad Bash(mem *) (includes snapshot/install); consider tightening to read-only subcommands",
+                            )
+                        )
+                except OSError:
+                    warnings.append(L("~/.grok/config.toml 无法读取", "Cannot read ~/.grok/config.toml"))
+
+    return {
+        "version": VERSION,
+        "config_path": CONF,
+        "discovery": conf.get("discovery", "explicit"),
+        "raw": raw,
+        "deep": deep,
+        "checks": checks,
+        "active_stores": len(st_list),
+        "total_md_files": len(files),
+        "total_bytes": sum(f["size"] for f in files),
+        "unregistered_stores": unregistered,
+        "oversized_files": oversized,
+        "suspected_archives": suspected_archives,
+        "instructions": instructions_status,
+        "warnings": warnings,
+        "suggestions": suggestions,
+    }
+
+
+def cmd_doctor(args):
+    conf = need_conf(as_json=args.json)
+    data = compute_doctor(conf, raw=args.raw, deep=args.deep)
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return
+
+    print(
+        L(
+            "mem doctor v{}（只读体检，不修改任何文件）\n".format(data["version"]),
+            "mem doctor v{} (read-only diagnostics; no files modified)\n".format(data["version"]),
+        )
+    )
+    print(
+        L(
+            "配置: {}   发现模式: {}   活跃库: {}   总计: {} 个 md ({})".format(
+                data["config_path"],
+                data["discovery"],
+                data["active_stores"],
+                data["total_md_files"],
+                human(data["total_bytes"]),
+            ),
+            "Config: {}   discovery: {}   stores: {}   total: {} md ({})".format(
+                data["config_path"],
+                data["discovery"],
+                data["active_stores"],
+                data["total_md_files"],
+                human(data["total_bytes"]),
+            ),
+        )
+    )
+    for chk in data["checks"]:
+        mark = "OK" if chk["ok"] else "WARN"
+        print("  [{}] {}: {}".format(mark, chk["name"], chk["detail"]))
+
+    if data["unregistered_stores"]:
+        print(L("\n发现未登记的新记忆目录：", "\nUnregistered new memory stores found:"))
+        for u in data["unregistered_stores"]:
+            print("  + {:11} {:>4} {}  {}".format(u["agent"], u["md_count"], L("个 md", "md"), u["path"]))
+
+    if data["oversized_files"]:
+        print(L("\n超大记忆文件（建议按 --section 或 --lines 分段读）：", "\nOversized memory files (use --section or --lines):"))
+        for ov in data["oversized_files"]:
+            print(
+                "  * {}  {}  ({} {})".format(
+                    ov["path"], human(ov["size"]), ov["headings"], L("个标题", "headings")
+                )
+            )
+
+    if data["suspected_archives"]:
+        print(L("\n疑似历史冻结快照：", "\nSuspected frozen snapshots:"))
+        for sa in data["suspected_archives"]:
+            print("  ~ {}  {}".format(sa["store"], sa["path"]))
+
+    if data["instructions"]:
+        print(L("\n全局指令块状态：", "\nGlobal instruction blocks:"))
+        for ins in data["instructions"]:
+            print("  - {:11} {:16} {}".format(ins["agent"], ins["status"], ins["path"]))
+
+    if data["warnings"]:
+        print(L("\n告警：", "\nWarnings:"))
+        for w in data["warnings"]:
+            print("  ! " + w)
+
+    if data["suggestions"]:
+        print(L("\n建议：", "\nSuggestions:"))
+        for s in data["suggestions"]:
+            print("  > " + s)
+
+
+def cmd_snapshot(args):
+    """Explicit write operation: commits git-backed stores listed explicitly in config.json."""
+    conf = need_conf()
+    # Snapshot ONLY operates on authorized stores explicitly listed in config.json (never runtime auto-discovered dirs)
+    conf_agents_set = set(conf.get("agents", []))
+    raw_stores = conf.get("stores", {})
     done = False
-    for k, v in stores(c).items():
-        g = v["path"]
-        if not os.path.isdir(f"{g}/.git"): continue
+    had_error = False
+    for key, meta in raw_stores.items():
+        if not isinstance(meta, dict) or meta.get("disabled") or not meta.get("path"):
+            continue
+        if meta.get("agent", "") not in conf_agents_set:
+            continue
+        expanded = resolve_config_path(meta["path"])
+        if has_symlink_root(expanded):
+            print(
+                L(
+                    "{}: 已跳过符号链接根目录（防止目标重定向）".format(key),
+                    "{}: skipped symlinked store root (prevents redirection)".format(key),
+                ),
+                file=sys.stderr,
+            )
+            continue
+        g = os.path.realpath(expanded)
+        if not os.path.isdir(g) or not os.path.isdir(os.path.join(g, ".git")):
+            continue
         done = True
-        n = sh(f"git -C '{g}' status --porcelain | wc -l").strip()
-        if n == "0":
-            print(L(f"{k}: 无改动。最近一次 ", f"{k}: no changes. Last snapshot ") + sh(f"git -C {g!r} log -1 --format=%ad --date=short")); continue
-        sh(f"git -C '{g}' add -A")
-        sh(f"git -C '{g}' commit -q -m 'mem snapshot {time.strftime('%Y-%m-%d %H:%M')}'")
-        print(L(f"{k}: {n} 个文件已快照 ", f"{k}: {n} files snapshotted ") + sh(f"git -C '{g}' log -1 --format=%h"))
-    if not done: print(L("没有带 git 的记忆库，无需快照。", "No git-backed memory store; nothing to snapshot."))
+        st = run_cmd(["git", "-C", g, "status", "--porcelain"])
+        if st is None or st.returncode != 0:
+            print(L("{}: git status 失败".format(key), "{}: git status failed".format(key)), file=sys.stderr)
+            had_error = True
+            continue
+        changed = [l for l in st.stdout.splitlines() if l.strip()]
+        if not changed:
+            last = run_cmd(["git", "-C", g, "log", "-1", "--format=%ad", "--date=short"])
+            d = last.stdout.strip() if last and last.returncode == 0 else "-"
+            print(L("{}: 无改动。最近一次 {}".format(key, d), "{}: no changes. Last snapshot {}".format(key, d)))
+            continue
+        add_r = run_cmd(["git", "-C", g, "add", "-A"])
+        if add_r is None or add_r.returncode != 0:
+            print(L("{}: git add 失败".format(key), "{}: git add failed".format(key)), file=sys.stderr)
+            had_error = True
+            continue
+        msg = "mem snapshot {}".format(time.strftime("%Y-%m-%d %H:%M"))
+        com_r = run_cmd(["git", "-C", g, "commit", "-q", "-m", msg])
+        if com_r is None or com_r.returncode != 0:
+            err = com_r.stderr.strip() if com_r else ""
+            print(L("{}: git commit 失败 {}".format(key, err), "{}: git commit failed {}".format(key, err)), file=sys.stderr)
+            had_error = True
+            continue
+        rev = run_cmd(["git", "-C", g, "log", "-1", "--format=%h"])
+        h = rev.stdout.strip() if rev and rev.returncode == 0 else ""
+        print(L("{}: {} 个文件已快照 {}".format(key, len(changed), h), "{}: {} files snapshotted {}".format(key, len(changed), h)))
+    if not done:
+        print(L("没有带 git 的已登记记忆库，无需快照。", "No explicitly configured git-backed memory store; nothing to snapshot."))
+    if had_error:
+        sys.exit(1)
 
-USAGE = L("""用法:
-  mem init --agents a,b,c [--path 名字=目录]   先问过主人再运行
-  mem install [--apply]                        把指令写进各工具（默认只预演）
-  mem map                                      各库现状（现算）
-  mem search 词 [词2...] [--agent 工具] [--raw] [--deep]
-  mem show 路径 [--section '标题']
-  mem recent [--days N] [--agent 工具] [词]
-  mem snapshot                                 给带 git 的记忆库打快照
-  mem --version""", """Usage:
-  mem init --agents a,b,c [--path name=dir]    ask the owner before running
-  mem install [--apply]                        write rules into each agent (dry-run by default)
-  mem map                                      store overview (measured live)
-  mem search word [word2...] [--agent name] [--raw] [--deep]
-  mem show path [--section 'heading']
-  mem recent [--days N] [--agent name] [word]
-  mem snapshot                                 commit git-backed stores
-  mem --version""")
+
+# ---------- CLI (argparse, Python 3.8+, allow_abbrev=False) ----------
+
+
+def build_parser():
+    p = argparse.ArgumentParser(
+        prog="mem",
+        description=L(
+            "跨 AI 工具共享记忆只读检索工具（原地读取，无需数据库或后台服务）",
+            "Read-only shared memory search across AI coding agents (in-place, no DB or daemon)",
+        ),
+        allow_abbrev=False,
+    )
+    p.add_argument("-V", "--version", action="version", version="mem {}".format(VERSION))
+    sub = p.add_subparsers(dest="cmd")
+
+    p_init = sub.add_parser("init", help=L("登记要共享的 AI 工具（先问过主人再运行）", "register agents to share (ask owner first)"), allow_abbrev=False)
+    p_init.add_argument("--agents", required=False, help=L("逗号分隔的工具名单", "comma-separated agent list"))
+    p_init.add_argument("--path", action="append", help=L("自定义工具目录 名字=路径（可重复）", "custom store name=path (repeatable)"))
+    p_init.add_argument(
+        "--discovery",
+        choices=("auto", "explicit", "hybrid"),
+        default="auto",
+        help=L("目录发现模式（默认 auto）", "store discovery mode (default: auto)"),
+    )
+    p_init.set_defaults(func=cmd_init)
+
+    p_inst = sub.add_parser("install", help=L("把规则块与只读白名单写入各工具（默认只预演）", "install rule blocks and read-only allowlists (dry-run by default)"), allow_abbrev=False)
+    p_inst.add_argument("--apply", action="store_true", help=L("真正写入", "write changes"))
+    p_inst.set_defaults(func=cmd_install)
+
+    p_map = sub.add_parser("map", help=L("查看各记忆库现状（现算）", "store overview (measured live)"), allow_abbrev=False)
+    p_map.add_argument("--agent", help=L("只看指定工具（逗号分隔）", "filter agents (comma-separated)"))
+    p_map.add_argument("--raw", action="store_true", help=L("包含 Codex L3 原始记忆", "include Codex L3 raw memories"))
+    p_map.add_argument("--deep", action="store_true", help=L("包含 Codex L4 活动证据", "include Codex L4 evidence"))
+    p_map.add_argument("--json", action="store_true", help=L("输出 JSON", "JSON output"))
+    p_map.set_defaults(func=cmd_map)
+
+    p_search = sub.add_parser("search", help=L("跨库检索记忆", "search across memory stores"), allow_abbrev=False)
+    p_search.add_argument("words", nargs="+", help=L("一个或多个检索词（用 -- 分隔带横线的词）", "one or more query terms (use -- before leading-dash terms)"))
+    p_search.add_argument("--agent", help=L("只搜指定工具（逗号分隔）", "filter agents (comma-separated)"))
+    p_search.add_argument("--raw", action="store_true", help=L("包含 Codex L3 原始记忆", "include Codex L3 raw memories"))
+    p_search.add_argument("--deep", action="store_true", help=L("包含 Codex L4 活动证据", "include Codex L4 evidence"))
+    p_search.add_argument("--and", dest="strict_and", action="store_true", help=L("仅显示覆盖全部词组的结果", "only return hits covering all query groups"))
+    p_search.add_argument("--since", type=int, default=None, help=L("仅显示最近 N 天修改过的文件", "only files modified within N days"))
+    p_search.add_argument("--limit", type=int, default=8, help=L("每层最多显示条数（默认 8）", "max hits per layer (default 8)"))
+    p_search.add_argument("--backend", choices=("auto", "rg", "python"), default="auto", help=L("检索后端（默认 auto）", "search backend (default auto)"))
+    p_search.add_argument("--json", action="store_true", help=L("输出 JSON", "JSON output"))
+    p_search.set_defaults(func=cmd_search)
+
+    p_show = sub.add_parser("show", help=L("在授权范围内读取指定记忆文件或小节", "read an authorized memory file or section"), allow_abbrev=False)
+    p_show.add_argument("path", help=L("文件路径（来自 mem search 或相对库根）", "file path (from mem search or relative to store root)"))
+    p_show.add_argument("--section", help=L("按 Markdown 标题读取整节（保留嵌套子标题）", "read section by Markdown heading (preserves nested subheadings)"))
+    p_show.add_argument("--lines", help=L("按原文件绝对行号读取，如 1:200", "read absolute line range, e.g. 1:200"))
+    p_show.add_argument("--max-lines", type=int, default=DEFAULT_SHOW_MAX_LINES, help=L("单次最大输出行数（默认 200）", "max lines returned (default 200)"))
+    p_show.add_argument("--max-chars", type=int, default=DEFAULT_SHOW_MAX_CHARS, help=L("单次最大输出字符数（默认 24000）", "max chars returned (default 24000)"))
+    p_show.add_argument("--outline-depth", type=int, default=DEFAULT_OUTLINE_DEPTH, help=L("大文件大纲最大标题层级（默认 2）", "max heading depth for large-file outline (default 2)"))
+    p_show.add_argument("--raw", action="store_true", help=L("允许读取 Codex L3 原始层文件", "allow reading Codex L3 raw files"))
+    p_show.add_argument("--deep", action="store_true", help=L("允许读取 Codex L4 证据层文件", "allow reading Codex L4 evidence files"))
+    p_show.add_argument("--json", action="store_true", help=L("输出 JSON", "JSON output"))
+    p_show.set_defaults(func=cmd_show)
+
+    p_recent = sub.add_parser("recent", help=L("按修改时间倒序列出近期记忆文件", "list recently modified memory files (newest first)"), allow_abbrev=False)
+    p_recent.add_argument("--days", type=int, default=7, help=L("最近天数（默认 7）", "lookback days (default 7)"))
+    p_recent.add_argument("--agent", help=L("只看指定工具（逗号分隔）", "filter agents (comma-separated)"))
+    p_recent.add_argument("--limit", type=int, default=12, help=L("最多显示文件数（默认 12）", "max files returned (default 12)"))
+    p_recent.add_argument("--raw", action="store_true", help=L("包含 Codex L3 原始层", "include Codex L3 raw"))
+    p_recent.add_argument("--deep", action="store_true", help=L("包含 Codex L4 证据层", "include Codex L4 evidence"))
+    p_recent.add_argument("--json", action="store_true", help=L("输出 JSON", "JSON output"))
+    p_recent.add_argument("words", nargs="*", help=L("可选关键词过滤（支持别名）", "optional filter terms (alias-aware)"))
+    p_recent.set_defaults(func=cmd_recent)
+
+    p_doc = sub.add_parser("doctor", help=L("只读体检：检查目录、大文件、指令块与安全配置", "read-only diagnostics: stores, oversized files, rules, allowlists"), allow_abbrev=False)
+    p_doc.add_argument("--raw", action="store_true", help=L("包含 Codex L3 原始层检查", "include Codex L3 raw layer"))
+    p_doc.add_argument("--deep", action="store_true", help=L("包含 Codex L4 证据层检查", "include Codex L4 evidence layer"))
+    p_doc.add_argument("--json", action="store_true", help=L("输出 JSON", "JSON output"))
+    p_doc.set_defaults(func=cmd_doctor)
+
+    p_snap = sub.add_parser("snapshot", help=L("写操作：给带 git 的已登记记忆库打快照", "write op: commit explicitly configured git-backed stores"), allow_abbrev=False)
+    p_snap.set_defaults(func=cmd_snapshot)
+
+    return p
+
+
+def main(argv=None):
+    parser = build_parser()
+    argv = sys.argv[1:] if argv is None else argv
+    if not argv or argv[0] == "help":
+        parser.print_help()
+        return 0
+    args = parser.parse_args(argv)
+    if not getattr(args, "cmd", None):
+        parser.print_help()
+        return 0
+    if args.cmd == "init" and not args.agents:
+        print(UNCONFIGURED.format(known=", ".join(REGISTRY)))
+        return 2
+    args.func(args)
+    return 0
+
 
 if __name__ == "__main__":
-    a = sys.argv[1:]
-    if not a or a[0] in ("-h", "--help", "help"):
-        print(__doc__); print(USAGE); sys.exit(0)
-    if a[0] in ("-V", "--version"): print(f"mem {VERSION}"); sys.exit(0)
-    cmd, rest = a[0], a[1:]
-    flag = lambda k: rest[rest.index(k) + 1] if k in rest and rest.index(k) + 1 < len(rest) else None
-    words = [w for i, w in enumerate(rest) if not w.startswith("--") and (i == 0 or not rest[i-1].startswith("--"))]
-    if cmd == "init":
-        ag = flag("--agents")
-        if not ag: print(UNCONFIGURED.format(known=", ".join(REGISTRY))); sys.exit(2)
-        extra = {}
-        for i, w in enumerate(rest):
-            if w == "--path" and i + 1 < len(rest) and "=" in rest[i+1]:
-                k, v = rest[i+1].split("=", 1); extra[k] = v
-        cmd_init([s.strip() for s in ag.split(",") if s.strip()], extra)
-    elif cmd == "install":  cmd_install("--apply" in rest)
-    elif cmd == "map":      cmd_map()
-    elif cmd == "search":   cmd_search(words, "--raw" in rest, "--deep" in rest, flag("--agent"))
-    elif cmd == "show":     cmd_show(rest[0], flag("--section")) if rest else print(USAGE)
-    elif cmd == "recent":   cmd_recent(int(flag("--days") or 7), words[0] if words else None, flag("--agent"))
-    elif cmd == "snapshot": cmd_snapshot()
-    else: print(L(f"未知子命令: {cmd}\n", f"Unknown command: {cmd}\n") + USAGE)
+    sys.exit(main())

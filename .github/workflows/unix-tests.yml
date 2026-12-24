@@ -1,0 +1,48 @@
+name: Unix memory tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            python-version: '3.8'
+          - os: macos-latest
+            python-version: '3.11'
+          - os: macos-latest
+            python-version: '3.13'
+          - os: ubuntu-24.04
+            python-version: '3.8'
+          - os: ubuntu-latest
+            python-version: '3.11'
+          - os: ubuntu-latest
+            python-version: '3.13'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Ensure ripgrep is installed
+        shell: bash
+        run: |
+          if ! command -v rg >/dev/null 2>&1; then
+            if [ "${RUNNER_OS}" = "Linux" ]; then
+              sudo apt-get update && sudo apt-get install -y ripgrep
+            elif [ "${RUNNER_OS}" = "macOS" ]; then
+              brew install ripgrep
+            fi
+          fi
+          rg --version
+      - name: Run mem test suite (rg + pure-Python differential)
+        env:
+          MEM_REQUIRE_RG: "1"
+        run: python -m unittest discover -s tests -p "test_*.py" -v
